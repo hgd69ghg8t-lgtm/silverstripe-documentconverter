@@ -11,7 +11,6 @@ use SilverStripe\Forms\FieldList;
 use SilverStripe\Forms\HeaderField;
 use SilverStripe\Forms\LiteralField;
 use SilverStripe\Forms\TreeDropdownField;
-use SilverStripe\View\Requirements;
 
 /**
  * Provides a document import capability through the use of an external service.
@@ -38,9 +37,6 @@ class SettingsField extends CompositeField
                 "{$class}::__construct does not accept extra parameters."
             );
         }
-
-        // Add JS specific to this field.
-        Requirements::javascript('silverstripe/documentconverter: client/dist/js/DocumentConversionField.js');
 
         $fields = FieldList::create([
             LiteralField::create(

@@ -3,20 +3,20 @@
 namespace SilverStripe\DocumentConverter;
 
 use SilverStripe\Assets\File;
+use SilverStripe\Core\Extension;
 use SilverStripe\Forms\FieldList;
-use SilverStripe\ORM\DataExtension;
 
 /**
  * @method File ImportedFromFile()
  */
-class PageExtension extends DataExtension
+class PageExtension extends Extension
 {
 
     private static $has_one = [
         'ImportedFromFile' => File::class
     ];
 
-    public function updateCMSFields(FieldList $fields)
+    protected function updateCMSFields(FieldList $fields)
     {
         /*
         // Currently the ToggleCompositeField plays badly with TreeDropdownField formatting.
@@ -27,6 +27,8 @@ class PageExtension extends DataExtension
             ])->setHeadingLevel(4)
         );
          */
+        // Remove the scaffolded has_one field, as SettingsField includes its own field with the same name
+        $fields->removeByName('ImportedFromFile');
         $fields->findOrMakeTab(
             'Root.Import',
             _t(__CLASS__ . '.ImportTab', 'Import')

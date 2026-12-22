@@ -4,6 +4,7 @@ namespace SilverStripe\DocumentConverter\Tests;
 
 use SilverStripe\CMS\Model\SiteTree;
 use SilverStripe\Dev\SapphireTest;
+use SilverStripe\DocumentConverter\ImportField;
 use SilverStripe\DocumentConverter\PageExtension;
 use SilverStripe\DocumentConverter\SettingsField;
 
@@ -21,5 +22,12 @@ class PageExtensionTest extends SapphireTest
             SettingsField::class,
             $fields->fieldByName('Root.Import')->Fields()->First()
         );
+    }
+
+    public function testImportedFromFileFieldIsNotDuplicated()
+    {
+        // Throws an exception if there are fields with duplicate names
+        $fields = (new SiteTree)->getCMSFields()->dataFields();
+        $this->assertInstanceOf(ImportField::class, $fields['ImportedFromFile']);
     }
 }

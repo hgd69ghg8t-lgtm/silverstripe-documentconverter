@@ -3,11 +3,10 @@
 namespace SilverStripe\DocumentConverter;
 
 use CURLFile;
-use SilverStripe\Assets\Folder;
+use SilverStripe\Assets\Filesystem;
 use SilverStripe\Core\Config\Configurable;
 use SilverStripe\Core\Environment;
 use SilverStripe\Core\Injector\Injectable;
-use SilverStripe\ORM\DataObject;
 use ZipArchive;
 
 /**
@@ -50,6 +49,11 @@ class ServiceConnector
      * ID of a SilverStripe\Assets\Folder
      */
     protected $chosenFolderID;
+
+    /**
+     * Temporary directory holding the converted document and its images.
+     */
+    protected ?string $outputDir = null;
 
     /**
      * @var array instance specific connection details
@@ -127,6 +131,26 @@ class ServiceConnector
         return $this->getDetail('url');
     }
 
+    /**
+     * Get the temporary directory containing the images which came along with the document.
+     * Image paths in the imported content are relative to this directory.
+     */
+    public function getOutputDir(): ?string
+    {
+        return $this->outputDir;
+    }
+
+    /**
+     * Remove any temporary files. Should be called once the imported content has been processed.
+     */
+    public function cleanup(): void
+    {
+        if ($this->outputDir && is_dir($this->outputDir)) {
+            Filesystem::removeFolder($this->outputDir);
+        }
+        $this->outputDir = null;
+    }
+
     public function import()
     {
         $ch = curl_init();
@@ -146,19 +170,16 @@ class ServiceConnector
             CURLOPT_TIMEOUT => 100,
         ]);
 
-        $chosenFolder = ($this->chosenFolderID) ? DataObject::get_by_id(Folder::class, $this->chosenFolderID) : null;
-        $folderName = ($chosenFolder) ? '/' . $chosenFolder->Name : '';
-        $outname = tempnam(ASSETS_PATH, 'convert');
-        $outzip = $outname . '.zip';
-        $out = fopen($outzip ?? '', 'w');
+        $outzip = tempnam(TEMP_PATH, 'convert');
+        $out = fopen($outzip, 'w');
         curl_setopt($ch, CURLOPT_FILE, $out);
         $returnValue = curl_exec($ch);
         $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
         fclose($out);
-        chmod($outzip ?? '', 0666);
 
         if (!$returnValue || ($status != 200)) {
+            unlink($outzip);
             return ['error' => _t(
                 __CLASS__ . '.SERVERUNREACHABLE',
                 'Could not contact document conversion server. Please try again later ' .
@@ -167,20 +188,20 @@ class ServiceConnector
             )];
         }
 
-        // extract the converted document into assets
+        // Extract the converted document. This isn't done inside the assets directory, as that's publicly
+        // accessible and may already contain files with the same names.
         // you need php zip, e.g. apt-get install php-zip
+        $this->outputDir = TEMP_PATH . DIRECTORY_SEPARATOR . uniqid('documentconverter', true);
+        Filesystem::makeFolder($this->outputDir);
         $zip = new ZipArchive();
-
-        if ($zip->open($outzip)) {
-            $zip->extractTo(ASSETS_PATH .$folderName);
+        if ($zip->open($outzip) === true) {
+            $zip->extractTo($this->outputDir);
             $zip->close();
         }
+        unlink($outzip);
 
-        // remove temporary files
-        unlink($outname ?? '');
-        unlink($outzip ?? '');
-
-        if (!file_exists(ASSETS_PATH . $folderName . '/index.html')) {
+        $index = $this->outputDir . '/index.html';
+        if (!file_exists($index)) {
             return ['error' =>  _t(
                 __CLASS__ . '.PROCESSFAILED',
                 'Could not process document, please double-check you uploaded a .doc or .docx format.',
@@ -188,10 +209,6 @@ class ServiceConnector
             )];
         }
 
-        $content = file_get_contents(ASSETS_PATH . $folderName . '/index.html');
-
-        unlink(ASSETS_PATH . $folderName . '/index.html');
-
-        return $content;
+        return file_get_contents($index);
     }
 }

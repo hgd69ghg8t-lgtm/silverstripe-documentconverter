@@ -13,8 +13,9 @@
   },
   "dependencies": {},
   "devDependencies": {
-    "@silverstripe/eslint-config": "^1.1.0",
-    "@silverstripe/webpack-config": "^2.0.0",
+    "@silverstripe/eslint-config": "^2.1.0",
+    "@silverstripe/webpack-config": "^3.1",
+    "eslint": "^8.26.0",
     "webpack": "^5.104.1",
     "webpack-cli": "^5.0.0"
   },

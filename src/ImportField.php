@@ -9,20 +9,16 @@ use DOMXPath;
 use Page;
 use SilverStripe\AssetAdmin\Forms\UploadField;
 use SilverStripe\Assets\File;
-use SilverStripe\Assets\FileNameFilter;
 use SilverStripe\Assets\Folder;
 use SilverStripe\Assets\Image;
-use SilverStripe\Assets\Upload;
+use SilverStripe\Assets\Storage\AssetStore;
 use SilverStripe\Core\Config\Config;
 use SilverStripe\Core\Convert;
 use SilverStripe\Core\Injector\Injector;
-use SilverStripe\Control\Director;
 use SilverStripe\Control\HTTPRequest;
 use SilverStripe\Control\HTTPResponse;
 use SilverStripe\Forms\HTMLEditor\HTMLEditorConfig;
 use SilverStripe\Forms\HTMLEditor\HTMLEditorSanitiser;
-use SilverStripe\ORM\DataObject;
-use SilverStripe\Versioned\Versioned;
 use SilverStripe\View\Parsers\HTMLValue;
 use Tidy;
 
@@ -59,6 +55,11 @@ class ImportField extends UploadField
     private static $importer_class = ServiceConnector::class;
 
     /**
+     * Child pages which existed before the import and haven't been reused by it, keyed by ID.
+     */
+    private array $unusedChildren = [];
+
+    /**
      * Process the document immediately upon upload.
      */
     public function upload(HTTPRequest $request)
@@ -76,47 +77,59 @@ class ImportField extends UploadField
         $tmpfile = $request->postVar('Upload');
 
         // Check if the file has been uploaded into the temporary storage.
-        if (!$tmpfile) {
-            $return = [
-                'error' => _t(
-                    'SilverStripe\\AssetAdmin\\Forms\\UploadField.FIELDNOTSET',
-                    'File information not found'
-                )
-            ];
-        } else {
-            $return = [
-                'name' => $tmpfile['name'],
-                'size' => $tmpfile['size'],
-                'type' => $tmpfile['type'],
-                'error' => $tmpfile['error']
-            ];
+        if (!$tmpfile || !empty($tmpfile['error'])) {
+            return $this->errorResponse(_t(
+                'SilverStripe\\AssetAdmin\\Forms\\UploadField.FIELDNOTSET',
+                'File information not found'
+            ));
         }
 
-        if (!$return['error']) {
-            // Get options for this import.
-            $splitHeader = (int)$request->postVar('SplitHeader');
-            $keepSource = (bool)$request->postVar('KeepSource');
-            $chosenFolderID = (int)$request->postVar('ChosenFolderID');
-            $publishPages = (bool)$request->postVar('PublishPages');
-            $includeTOC = (bool)$request->postVar('IncludeTOC');
+        // Get options for this import.
+        $splitHeader = (int)$request->postVar('SplitHeader');
+        $keepSource = (bool)$request->postVar('KeepSource');
+        $chosenFolderID = (int)$request->postVar('ChosenFolderID');
+        $publishPages = $request->postVar('PublishPages') && $this->form->getRecord()->canPublish();
+        $includeTOC = (bool)$request->postVar('IncludeTOC');
 
-            // Process the document and write the page.
-            $preservedDocument = null;
-            if ($keepSource) {
-                $preservedDocument = $this->preserveSourceDocument($tmpfile, $chosenFolderID);
-            }
-
-            $importResult = $this->importFromPOST($tmpfile, $splitHeader, $publishPages, $chosenFolderID);
-            if (is_array($importResult) && isset($importResult['error'])) {
-                $return['error'] = $importResult['error'];
-            } elseif ($includeTOC) {
-                $this->writeTOC($publishPages, $keepSource ? $preservedDocument : null);
+        // Process the document and write the page.
+        $preservedDocument = null;
+        if ($keepSource) {
+            $preservedDocument = $this->preserveSourceDocument($tmpfile, $chosenFolderID);
+            if (!$preservedDocument) {
+                $errors = $this->getUpload()->getErrors();
+                $this->getUpload()->clearErrors();
+                return $this->errorResponse(implode(' ', $errors));
             }
         }
 
-        $response = HTTPResponse::create(json_encode([$return]));
-        $response->addHeader('Content-Type', 'application/json');
-        return $response;
+        $importResult = $this->importFromPOST($tmpfile, $splitHeader, $publishPages, $chosenFolderID);
+        if (is_array($importResult) && isset($importResult['error'])) {
+            return $this->errorResponse($importResult['error']);
+        }
+        if ($includeTOC) {
+            $this->writeTOC($publishPages, $preservedDocument);
+        }
+
+        // Don't include an "error" key here, UploadField treats its presence as a failed upload.
+        return $this->jsonResponse([[
+            'name' => $tmpfile['name'],
+            'size' => $tmpfile['size'],
+            'type' => $tmpfile['type'],
+        ]]);
+    }
+
+    /**
+     * Report a failure in the format expected by the UploadField react component.
+     */
+    private function errorResponse(string $message): HTTPResponse
+    {
+        return $this->jsonResponse(['message' => ['type' => 'error', 'value' => $message]], 400);
+    }
+
+    private function jsonResponse(array $data, int $status = 200): HTTPResponse
+    {
+        return HTTPResponse::create(json_encode($data), $status)
+            ->addHeader('Content-Type', 'application/json');
     }
 
     /**
@@ -124,14 +137,15 @@ class ImportField extends UploadField
      *
      * @param $tmpfile Temporary file data structure.
      * @param int $chosenFolderID Target folder.
-     * @return File Stored file.
+     * @return File|null Stored file, or null if the file isn't valid.
      */
     protected function preserveSourceDocument($tmpfile, $chosenFolderID = null)
     {
-        $upload = Upload::create();
-
+        $folder = $chosenFolderID ? Folder::get()->byID($chosenFolderID) : null;
         $file = File::create();
-        $upload->loadIntoFile($tmpfile, $file, $chosenFolderID);
+        if (!$this->getUpload()->loadIntoFile($tmpfile, $file, $folder ? $folder->getFilename() : false)) {
+            return null;
+        }
 
         $page = $this->form->getRecord();
         $page->ImportedFromFileID = $file->ID;
@@ -234,10 +248,7 @@ class ImportField extends UploadField
 
         if ($subtitle) {
             // Write the chapter page to a subpage.
-            $page = DataObject::get_one(
-                'Page',
-                sprintf('"Title" = \'%s\' AND "ParentID" = %d', $subtitle, $record->ID)
-            );
+            $page = Page::get()->filter(['Title' => $subtitle, 'ParentID' => $record->ID])->first();
             if (!$page) {
                 $page = Page::create();
                 $page->ParentID = $record->ID;
@@ -245,7 +256,6 @@ class ImportField extends UploadField
             }
 
             unset($this->unusedChildren[$page->ID]);
-            file_put_contents(ASSETS_PATH . '/index-' . $sort . '.html', $this->getBodyText($subdoc, $subnode));
 
             if ($sort) {
                 $page->Sort = $sort;
@@ -290,6 +300,7 @@ class ImportField extends UploadField
         $content = $importer->import();
 
         if (is_array($content) && isset($content['error'])) {
+            $importer->cleanup();
             return $content;
         }
 
@@ -313,31 +324,10 @@ class ImportField extends UploadField
         $doc = $htmlValue->getDocument();
         $xpath = new DOMXPath($doc);
 
-        // make sure any images are added as Image records with a relative link to assets
-        $chosenFolder = ($this->chosenFolderID) ? DataObject::get_by_id(Folder::class, $this->chosenFolderID) : null;
-        $folderName = ($chosenFolder) ? '/' . $chosenFolder->Name : '';
-        $imgs = $xpath->query('//img');
-        for ($i = 0; $i < $imgs->length; $i++) {
-            $img = $imgs->item($i);
-            $originalPath = 'assets/' . $folderName . '/' . $img->getAttribute('src');
-            $name = FileNameFilter::create()->filter(basename($originalPath ?? ''));
-
-            $image = Image::get()->filter([
-                'Name' => $name,
-                'ParentID' => (int)$chosenFolderID
-            ])->first();
-            if (!($image && $image->exists())) {
-                $image = Image::create();
-                $image->ParentID = (int)$chosenFolderID;
-                $image->Name = $name;
-                $image->write();
-            }
-
-            // make sure it's put in place correctly so Image record knows where it is.
-            // e.g. in the case of underscores being renamed to dashes.
-            @rename(Director::getAbsFile($originalPath) ?? '', Director::getAbsFile($image->getFilename()) ?? '');
-
-            $img->setAttribute('src', $image->getFilename());
+        try {
+            $this->importImages($doc, $xpath, $importer->getOutputDir(), (int)$chosenFolderID);
+        } finally {
+            $importer->cleanup();
         }
 
         $remove_rules = [
@@ -486,19 +476,63 @@ class ImportField extends UploadField
         }
 
         foreach ($this->unusedChildren as $child) {
-            $origStage = Versioned::current_stage();
-
-            Versioned::set_stage(Versioned::DRAFT);
-            $draft = clone $child;
-            $draft->delete();
-
-            Versioned::set_stage(Versioned::LIVE);
-            $published = clone $child;
-            $published->delete();
-
-            Versioned::set_stage($origStage);
+            if ($child->canDelete()) {
+                $child->doArchive();
+            }
         }
 
         $sourcePage->write();
+    }
+
+    /**
+     * Store the images extracted alongside the document as Image records, and replace the
+     * matching img elements with image shortcodes.
+     */
+    private function importImages(DOMDocument $doc, DOMXPath $xpath, ?string $outputDir, int $chosenFolderID): void
+    {
+        $outputDir = $outputDir ? realpath($outputDir) : false;
+        if (!$outputDir) {
+            return;
+        }
+
+        $folder = $chosenFolderID ? Folder::get()->byID($chosenFolderID) : null;
+        foreach (iterator_to_array($xpath->query('//img')) as $img) {
+            $path = realpath($outputDir . '/' . rawurldecode($img->getAttribute('src')));
+            // The src comes from the document, so make sure it can't be used to reach any other files.
+            if (!$path
+                || !is_file($path)
+                || !str_starts_with($path, $outputDir . DIRECTORY_SEPARATOR)
+                || File::get_app_category(pathinfo($path, PATHINFO_EXTENSION)) !== 'image'
+            ) {
+                continue;
+            }
+
+            // Reuse the image if the same one has been imported before
+            $image = Image::get()->filter([
+                'ParentID' => $folder ? $folder->ID : 0,
+                'FileHash' => sha1_file($path),
+            ])->first();
+            if (!$image) {
+                $image = Image::create();
+                $image->setFromLocalFile(
+                    $path,
+                    ($folder ? $folder->getFilename() : '') . basename($path),
+                    null,
+                    null,
+                    ['conflict' => AssetStore::CONFLICT_RENAME]
+                );
+                $image->write();
+            }
+
+            $shortcode = sprintf('[image src="%s" id="%d"', $image->getURL(), $image->ID);
+            foreach (['width', 'height', 'alt', 'title'] as $name) {
+                // Remove characters which would break the shortcode
+                $value = str_replace(['"', '[', ']'], '', $img->getAttribute($name));
+                if ($value !== '') {
+                    $shortcode .= sprintf(' %s="%s"', $name, $value);
+                }
+            }
+            $img->parentNode->replaceChild($doc->createTextNode($shortcode . ']'), $img);
+        }
     }
 }
