@@ -285,6 +285,8 @@ class ImportFieldTest extends SapphireTest
 
         // Choosing an existing file wouldn't import it
         $this->assertFalse($field->getAttachEnabled());
+        // Uploads aren't changes which need to be saved with the page
+        $this->assertTrue($field->hasExtraClass('no-change-track'));
         $this->assertSame(['doc', 'docx'], $field->getAllowedExtensions());
     }
 
@@ -396,6 +398,107 @@ class ImportFieldTest extends SapphireTest
         $this->assertFalse($page->isModifiedOnDraft());
     }
 
+    public function testKeptDocumentIsReplacedByNextImport()
+    {
+        $page = $this->createPage();
+        $options = ['KeepSource' => 1, 'IncludeTOC' => 1, 'PublishPages' => 1];
+        $this->import($page, $options);
+        $first = $this->reload($page)->ImportedFromFile();
+        $this->assertTrue($first->isPublished());
+
+        $this->import($page, $options);
+        $second = $this->reload($page)->ImportedFromFile();
+        $this->assertNotSame($first->ID, $second->ID);
+        // There's only one copy of the document, and it didn't need to be renamed
+        $this->assertSame(['test.docx'], File::get()->exclude('ClassName', Folder::class)->column('Name'));
+        $this->assertSame($first->getFilename(), $second->getFilename());
+        $this->assertNull(Versioned::get_by_stage(File::class, Versioned::LIVE)->byID($first->ID));
+
+        // It's also removed when the next import doesn't keep its document
+        $this->import($page, ['PublishPages' => 1]);
+        $this->assertSame(0, File::get()->exclude('ClassName', Folder::class)->count());
+    }
+
+    public function testKeptDocumentIsLeftIfItIsStillUsed()
+    {
+        // The published page links to the document, and this import doesn't publish the page
+        $page = $this->createPage();
+        $this->import($page, ['KeepSource' => 1, 'IncludeTOC' => 1, 'PublishPages' => 1]);
+        $published = $this->reload($page)->ImportedFromFileID;
+        $this->import($page);
+        $this->assertNotNull(File::get()->byID($published));
+
+        // Another page links to the document
+        $page = $this->createPage();
+        $this->import($page, ['KeepSource' => 1]);
+        $linked = $this->reload($page)->ImportedFromFileID;
+        $other = $this->createPage();
+        $other->Content = '<p><a href="[file_link,id=' . $linked . ']">Document</a></p>';
+        $other->write();
+        $this->import($page);
+        $this->assertNotNull(File::get()->byID($linked));
+
+        // Another page was imported from the document
+        $page = $this->createPage();
+        $this->import($page, ['KeepSource' => 1]);
+        $shared = $this->reload($page)->ImportedFromFileID;
+        $other = $this->createPage();
+        $other->ImportedFromFileID = $shared;
+        $other->write();
+        $this->import($page);
+        $this->assertNotNull(File::get()->byID($shared));
+    }
+
+    public function testHiddenSubpagesAreReplaced()
+    {
+        MockDocvertService::$result = '<p>Intro</p><h1>One</h1><p>First</p><h1>Two</h1><p>Second</p>';
+        $page = $this->createPage();
+        $old = $this->createChild($page, 'Old');
+        $reused = $this->createChild($page, 'Two');
+        foreach ([$old, $reused] as $child) {
+            $child->ShowInMenus = false;
+            $child->write();
+        }
+        $this->import($page, ['SplitHeader' => 1, 'IncludeTOC' => 1]);
+
+        $page = $this->reload($page);
+        $this->assertNull(Page::get()->byID($old->ID));
+        $this->assertSame(['One', 'Two'], $page->AllChildren()->column('Title'));
+        // The table of contents covers all of the document, including the page which is hidden from menus
+        $this->assertStringContainsString('[sitetree_link,id=' . $reused->ID . ']', $page->Content);
+    }
+
+    public function testConfirmationMessages()
+    {
+        $page = $this->createPage();
+        $field = $this->createField($page);
+        $messages = $field->getConfirmationMessages();
+        $this->assertSame('Import this document?', $messages['title']);
+        // There aren't any subpages to warn about
+        $this->assertArrayNotHasKey('subpages', $messages);
+        $this->assertArrayNotHasKey('subpagesSplit', $messages);
+
+        $hidden = $this->createChild($page, 'One');
+        $hidden->ShowInMenus = false;
+        $hidden->write();
+        $messages = $this->createField($page)->getConfirmationMessages();
+        $this->assertSame('Its subpage will be archived.', $messages['subpages']);
+        $this->assertStringStartsWith('Its subpage will be archived, unless', $messages['subpagesSplit']);
+
+        $this->createChild($page, 'Two');
+        $field = $this->createField($page);
+        $messages = $field->getConfirmationMessages();
+        $this->assertSame('Its 2 subpages will be archived.', $messages['subpages']);
+        $this->assertStringStartsWith('Its 2 subpages will be archived, apart from', $messages['subpagesSplit']);
+        // The messages are put together by the javascript, depending on the options which are chosen
+        $this->assertSame($messages, json_decode($field->getAttributes()['data-document-import-confirm'], true));
+
+        ImportField::config()->set('confirm_import', false);
+        $field = $this->createField($page);
+        $this->assertSame([], $field->getConfirmationMessages());
+        $this->assertArrayNotHasKey('data-document-import-confirm', $field->getAttributes());
+    }
+
     public function testDocumentIsNotKeptWhenImportFails()
     {
         MockDocvertService::$result = ['error' => 'It broke'];
@@ -456,16 +559,22 @@ class ImportFieldTest extends SapphireTest
         return Page::get()->byID($page->ID);
     }
 
+    private function createField(Page $page): ImportField
+    {
+        $field = ImportField::create('ImportedFromFile');
+        $form = Form::create(Controller::create(), 'Form', FieldList::create($field), FieldList::create());
+        $form->loadDataFrom($page);
+        $form->disableSecurityToken();
+        return $field;
+    }
+
     private function import(Page $page, array $options = [], array $upload = []): HTTPResponse
     {
         // Stands in for the temporary file which PHP stores an upload in
         $tmpName = $this->dir . '/upload';
         copy(__DIR__ . '/fixtures/document.docx', $tmpName);
 
-        $field = ImportField::create('ImportedFromFile');
-        $form = Form::create(Controller::create(), 'Form', FieldList::create($field), FieldList::create());
-        $form->loadDataFrom($page);
-        $form->disableSecurityToken();
+        $field = $this->createField($page);
         $request = new HTTPRequest('POST', '/', [], $options + ['Upload' => $upload + [
             'name' => 'test.docx',
             'size' => filesize($tmpName),

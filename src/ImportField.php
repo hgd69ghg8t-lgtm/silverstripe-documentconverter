@@ -23,7 +23,9 @@ use SilverStripe\Forms\HTMLEditor\HTMLEditorElementRule;
 use SilverStripe\Forms\HTMLEditor\HTMLEditorRuleSet;
 use SilverStripe\Forms\HTMLEditor\HTMLEditorSanitiser;
 use SilverStripe\Forms\HTMLEditor\TextAreaConfig;
+use SilverStripe\Versioned\Versioned;
 use SilverStripe\Model\List\SS_List;
+use SilverStripe\ORM\DataObject;
 use SilverStripe\ORM\DataObjectInterface;
 use SilverStripe\View\Parsers\HTMLValue;
 use Tidy;
@@ -70,6 +72,13 @@ class ImportField extends UploadField
         'doc' => true,
         'docx' => true,
     ];
+
+    /**
+     * Ask the user to confirm an import before it starts, as it replaces the page's content and subpages.
+     *
+     * @config
+     */
+    private static bool $confirm_import = true;
 
     /**
      * Elements and attributes to keep when the HTML editor doesn't say which ones it allows, which is the case
@@ -132,6 +141,8 @@ class ImportField extends UploadField
         parent::__construct($name, $title, $items);
         // Documents are imported as they're uploaded. Choosing a file from the CMS wouldn't import anything.
         $this->setAttachEnabled(false);
+        // Nothing in this field is saved with the page, so uploads shouldn't mark the page as having changes
+        $this->addExtraClass('no-change-track');
         $this->setAllowedExtensions(array_keys(array_filter(static::config()->get('allowed_extensions'))));
     }
 
@@ -149,6 +160,55 @@ class ImportField extends UploadField
      */
     public function saveInto(DataObjectInterface $record)
     {
+    }
+
+    public function getAttributes()
+    {
+        $attributes = parent::getAttributes();
+        $messages = $this->getConfirmationMessages();
+        if ($messages) {
+            $attributes['data-document-import-confirm'] = json_encode($messages);
+        }
+        return $attributes;
+    }
+
+    /**
+     * Get the parts of the message which asks the user to confirm an import. Which of them are shown depends
+     * on the import options, so they're put together in the browser.
+     *
+     * @return array Empty if imports don't need to be confirmed.
+     */
+    public function getConfirmationMessages(): array
+    {
+        if (!static::config()->get('confirm_import')) {
+            return [];
+        }
+
+        $messages = [
+            'title' => _t(__CLASS__ . '.CONFIRM_TITLE', 'Import this document?'),
+            'content' => _t(__CLASS__ . '.CONFIRM_CONTENT', 'It will replace the content of this page.'),
+            'publish' => _t(__CLASS__ . '.CONFIRM_PUBLISH', 'The changes will be published straight away.'),
+        ];
+
+        $page = $this->form ? $this->form->getRecord() : null;
+        $count = $page instanceof DataObject && $page->isInDB() && $page->hasMethod('AllChildren')
+            ? $page->AllChildren()->count()
+            : 0;
+        if ($count) {
+            $messages['subpages'] = _t(
+                __CLASS__ . '.CONFIRM_SUBPAGES',
+                'Its subpage will be archived.|Its {count} subpages will be archived.',
+                ['count' => $count]
+            );
+            $messages['subpagesSplit'] = _t(
+                __CLASS__ . '.CONFIRM_SUBPAGES_SPLIT',
+                'Its subpage will be archived, unless the document has a section with the same title.|'
+                    . 'Its {count} subpages will be archived, apart from those with the same title as a section '
+                    . 'of the document.',
+                ['count' => $count]
+            );
+        }
+        return $messages;
     }
 
     /**
@@ -211,6 +271,7 @@ class ImportField extends UploadField
 
             // The document is only kept once it has been imported, so that failed imports don't leave files behind.
             $page = $this->form->getRecord();
+            $this->discardPreviousDocument($publishPages);
             $preservedDocument = null;
             $changed = false;
             if ($keepSource) {
@@ -244,6 +305,44 @@ class ImportField extends UploadField
             'size' => $tmpfile['size'] ?? null,
             'type' => $tmpfile['type'] ?? null,
         ]]);
+    }
+
+    /**
+     * Archive the document which was kept by the last import of this page, so that a copy isn't left in the CMS
+     * for every import. It's left alone if anything else uses it.
+     *
+     * @param bool $published Whether the import has published the page.
+     */
+    private function discardPreviousDocument(bool $published): void
+    {
+        $page = $this->form->getRecord();
+        $document = $page->ImportedFromFileID ? File::get()->byID($page->ImportedFromFileID) : null;
+        if (!$document || $document instanceof Folder || !$document->canDelete()) {
+            return;
+        }
+
+        // The published version of the page may still link to the document
+        if ($document->isPublished() && !$published) {
+            return;
+        }
+
+        // It's linked to from some content
+        if ($document->BackLinks()->exists()) {
+            return;
+        }
+
+        // Another page was imported from it
+        $class = DataObject::getSchema()->classForField($page::class, 'ImportedFromFileID');
+        foreach ([Versioned::DRAFT, Versioned::LIVE] as $stage) {
+            $others = Versioned::get_by_stage($class, $stage)
+                ->filter('ImportedFromFileID', $document->ID)
+                ->exclude('ID', $page->ID);
+            if ($others->exists()) {
+                return;
+            }
+        }
+
+        $document->doArchive();
     }
 
     /**
@@ -294,8 +393,10 @@ class ImportField extends UploadField
         $content = '<ul>';
 
         if ($page) {
-            if ($page->Children()->Count() > 0) {
-                foreach ($page->Children() as $child) {
+            // This includes subpages which are hidden from menus
+            $children = $page->AllChildren();
+            if ($children->count() > 0) {
+                foreach ($children as $child) {
                     // Link with a shortcode, so the link keeps working if the page is moved or renamed
                     $content .= '<li><a href="[sitetree_link,id=' . $child->ID . ']">' .
                         Convert::raw2xml($child->Title) . '</a></li>';
@@ -573,7 +674,8 @@ class ImportField extends UploadField
 
         $this->writtenChildIDs = [];
         $this->unusedChildren = [];
-        foreach ($sourcePage->Children() as $child) {
+        // All of the subpages are replaced, including those which are hidden from menus
+        foreach ($sourcePage->AllChildren() as $child) {
             $this->unusedChildren[$child->ID] = $child;
         }
 

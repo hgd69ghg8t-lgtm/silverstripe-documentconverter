@@ -1,6 +1,16 @@
 en:
   SilverStripe\AssetAdmin\Forms\UploadField:
     FIELDNOTSET: 'File information not found'
+  SilverStripe\DocumentConverter\ImportField:
+    CONFIRM_CONTENT: 'It will replace the content of this page.'
+    CONFIRM_PUBLISH: 'The changes will be published straight away.'
+    CONFIRM_SUBPAGES:
+      one: 'Its subpage will be archived.'
+      other: 'Its {count} subpages will be archived.'
+    CONFIRM_SUBPAGES_SPLIT:
+      one: 'Its subpage will be archived, unless the document has a section with the same title.'
+      other: 'Its {count} subpages will be archived, apart from those with the same title as a section of the document.'
+    CONFIRM_TITLE: 'Import this document?'
   SilverStripe\DocumentConverter\PageExtension:
     ImportTab: Import
     ImportedFrom: 'This page was last imported from {document}.'
