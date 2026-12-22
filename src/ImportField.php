@@ -28,6 +28,7 @@ use SilverStripe\ORM\DB;
 use SilverStripe\ORM\DataObject;
 use SilverStripe\ORM\DataObjectInterface;
 use SilverStripe\View\Parsers\HTMLValue;
+use SilverStripe\View\Parsers\ShortcodeParser;
 use Throwable;
 use Tidy;
 
@@ -149,6 +150,12 @@ class ImportField extends UploadField
      * the "Path" of a copy of it.
      */
     private ?array $discardedAsset = null;
+
+    /**
+     * The shortcodes which the current import has made, keyed by the text that stands in for each of them until the
+     * content is written. That tells them apart from text in the document which looks like a shortcode.
+     */
+    private array $shortcodes = [];
 
     public function __construct($name, $title = null, ?SS_List $items = null)
     {
@@ -280,6 +287,7 @@ class ImportField extends UploadField
         // written or archived before something failed are put back, and files which were stored are removed.
         $this->storedFiles = [];
         $this->discardedAsset = null;
+        $this->shortcodes = [];
         try {
             DB::get_conn()->withTransaction(function () use (
                 $tmpfile,
@@ -491,7 +499,7 @@ class ImportField extends UploadField
                 foreach ($children as $child) {
                     // Link with a shortcode, so the link keeps working if the page is moved or renamed
                     $content .= '<li><a href="[sitetree_link,id=' . $child->ID . ']">' .
-                        Convert::raw2xml($child->Title) . '</a></li>';
+                        $this->disarmShortcodes(Convert::raw2xml($child->Title)) . '</a></li>';
                 }
                 $page->Content = $content . '</ul>';
             } else {
@@ -539,7 +547,38 @@ class ImportField extends UploadField
      */
     private function getHeadingText(DOMElement $heading): string
     {
-        return trim(preg_replace(['/\[image [^\]]*\]/u', '/\s+/u'], ' ', $heading->textContent));
+        $text = str_replace(array_keys($this->shortcodes), ' ', $heading->textContent);
+        return trim(preg_replace(['/\[image [^\]]*\]/u', '/\s+/u'], ' ', $text));
+    }
+
+    /**
+     * Get what's stored as the content of a page. The only shortcodes in it are those which the import has made.
+     */
+    private function getPageContent(DOMDocument $doc, DOMElement $body): string
+    {
+        return strtr($this->disarmShortcodes($this->getBodyText($doc, $body)), $this->shortcodes);
+    }
+
+    /**
+     * Make sure that text from a document which looks like a shortcode stays text, as it could otherwise have the
+     * website request an address, or show a file, which someone else chose.
+     *
+     * An invisible character (a word joiner) goes between the bracket and the name. Doubling the brackets is the
+     * usual way to escape a shortcode, but opening a page in the CMS takes that away from pictures and embedded media.
+     *
+     * @param string $html All of the HTML, as a shortcode can be made up of several pieces of text.
+     */
+    private function disarmShortcodes(string $html): string
+    {
+        $names = ShortcodeParser::get_active()->getRegisteredShortcodes()
+            + ShortcodeParser::get('default')->getRegisteredShortcodes()
+            // What the CMS uses on the content of a page which is opened
+            + ShortcodeParser::get('regenerator')->getRegisteredShortcodes();
+        if (!$names) {
+            return $html;
+        }
+        $names = implode('|', array_map(fn ($name) => preg_quote((string)$name, '~'), array_keys($names)));
+        return preg_replace("~\\[(?=/?(?:$names)(?!\\w))~", "[\u{2060}", $html);
     }
 
     protected function getBodyText($doc, $node)
@@ -593,7 +632,7 @@ class ImportField extends UploadField
             if ($sort) {
                 $page->Sort = $sort;
             }
-            $page->Content = $this->getBodyText($subdoc, $subnode);
+            $page->Content = $this->getPageContent($subdoc, $subnode);
             $page->write();
             $this->writtenChildIDs[] = $page->ID;
             if ($publishPages) {
@@ -601,7 +640,7 @@ class ImportField extends UploadField
             }
         } else {
             // Write to the master page.
-            $record->Content = $this->getBodyText($subdoc, $subnode);
+            $record->Content = $this->getPageContent($subdoc, $subnode);
             $record->write();
 
             if ($publishPages) {
@@ -874,7 +913,7 @@ class ImportField extends UploadField
 
     /**
      * Store the images extracted alongside the document as Image records, and replace the
-     * matching img elements with image shortcodes.
+     * matching img elements with what stands in for their image shortcodes, see $shortcodes.
      */
     private function importImages(DOMDocument $doc, DOMXPath $xpath, ?string $outputDir, int $chosenFolderID): void
     {
@@ -931,7 +970,10 @@ class ImportField extends UploadField
                     $shortcode .= sprintf(' %s="%s"', $name, $value);
                 }
             }
-            $img->parentNode->replaceChild($doc->createTextNode($shortcode . ']'), $img);
+            // Can't be guessed, so a document can't contain it
+            $placeholder = 'picture' . bin2hex(random_bytes(16)) . 'x';
+            $this->shortcodes[$placeholder] = $shortcode . ']';
+            $img->parentNode->replaceChild($doc->createTextNode($placeholder), $img);
         }
     }
 }

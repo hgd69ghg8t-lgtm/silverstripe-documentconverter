@@ -19,9 +19,11 @@ use SilverStripe\DocumentConverter\Tests\Stubs\TestPage;
 use SilverStripe\Forms\FieldList;
 use SilverStripe\Forms\Form;
 use SilverStripe\Forms\HTMLEditor\HTMLEditorConfig;
+use SilverStripe\Forms\HTMLEditor\HTMLEditorField;
 use SilverStripe\Forms\HTMLEditor\TextAreaConfig;
 use SilverStripe\TinyMCE\TinyMCEConfig;
 use SilverStripe\Versioned\Versioned;
+use SilverStripe\View\Parsers\ShortcodeParser;
 
 /**
  * What the HTML of a document becomes once it's the content of a page: with the rules of the TinyMCE editor, and with
@@ -39,6 +41,11 @@ class ImportedContentTest extends SapphireTest
 
     private string $editorConfig;
 
+    /**
+     * What replaced the handlers of shortcodes, to put them back.
+     */
+    private array $shortcodes = [];
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -52,10 +59,14 @@ class ImportedContentTest extends SapphireTest
         // The documents in these tests aren't real uploads
         Upload_Validator::config()->set('use_is_uploaded_file', false);
         $this->editorConfig = HTMLEditorConfig::get_active_identifier();
+        $this->shortcodes = ShortcodeParser::get('default')->getRegisteredShortcodes();
     }
 
     protected function tearDown(): void
     {
+        foreach ($this->shortcodes as $name => $handler) {
+            ShortcodeParser::get('default')->register($name, $handler);
+        }
         Filesystem::removeFolder($this->dir);
         MockDocvertService::$dir = null;
         HTMLEditorConfig::set_active_identifier($this->editorConfig);
@@ -140,6 +151,66 @@ class ImportedContentTest extends SapphireTest
         $this->assertLinksWork($content);
     }
 
+    public static function provideShortcodeText(): array
+    {
+        $cases = [
+            'enclosing' => ['<p>[embed url="http://internal-host/"]http://internal-host/[/embed]</p>'],
+            'picture' => ['<p>[image id="%d"]</p>'],
+            'links' => ['<p>[file_link,id=%1$d] [sitetree_link,id=%1$d]</p>'],
+            'already escaped' => ['<p>[[image id="%d"]] [[embed]http://internal-host/[/embed]]</p>'],
+            'in pieces' => [
+                '<p>[<font color="red">image</font> id="%d"] [<a>embed</a>]http://internal-host/[/embed]</p>'
+            ],
+            'around markup' => ['<p>[image alt="<strong>x</strong>" id="%d"]</p>'],
+            'heading' => ['<h1>[embed]http://internal-host/[/embed]</h1><p>[image id="%d"]</p>'],
+            'attribute' => ['<p><a href="[file_link,id=%1$d]" title="[file_link,id=%1$d]">Link</a></p>'],
+        ];
+        $all = [];
+        foreach ($cases as $name => $case) {
+            foreach (static::provideEditor() as $editor => $config) {
+                $all["$name, $editor"] = [...$config, ...$case];
+            }
+        }
+        return $all;
+    }
+
+    #[DataProvider('provideShortcodeText')]
+    public function testTextWhichLooksLikeAShortcodeStaysText(string $editor, string $html)
+    {
+        $this->useEditor($editor);
+        $calls = $this->watchShortcodes();
+        $this->createImageFile('own.png');
+        $html = sprintf($html, 5) . '<p>Own: <img src="own.png" alt="Own" /></p>';
+
+        foreach ([[], ['IncludeTOC' => 1], ['SplitHeader' => 1, 'IncludeTOC' => 1]] as $options) {
+            $page = $this->import($html, $options);
+            foreach ([$page, ...$page->AllChildren()] as $imported) {
+                $calls->exchangeArray([]);
+                // Opening a page in the CMS and saving it again doesn't bring it to life either
+                foreach ([$imported->Content, $this->saveInEditor($imported->Content)] as $content) {
+                    $imported->Content = $content;
+                    $rendered = $imported->obj('Content')->forTemplate();
+                    foreach ($calls as $call) {
+                        $this->assertContains($call, ['image Own', 'sitetree_link'], "$call from $content");
+                    }
+                }
+                if ($imported === $page && $page->AllChildren()->exists()) {
+                    $this->assertContains('sitetree_link', (array)$calls, 'The table of contents links to subpages');
+                }
+                if (!$options) {
+                    // The import's own shortcode still works, and the text can still be read
+                    $this->assertContains('image Own', (array)$calls);
+                    $text = html_entity_decode(strip_tags($html));
+                    foreach (['[image', '[embed', '[/embed]', 'http://internal-host/'] as $part) {
+                        if (str_contains($text, $part)) {
+                            $this->assertStringContainsString($part, $this->readable($rendered));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Use the rules of the TinyMCE editor ("cms"), or an editor which doesn't say what it allows.
      */
@@ -153,6 +224,45 @@ class ImportedContentTest extends SapphireTest
             HTMLEditorConfig::set_config($editor, new TextAreaConfig());
         }
         HTMLEditorConfig::set_active_identifier($editor);
+    }
+
+    /**
+     * What's left of content once a page has been opened in the CMS and saved. This is the server's part of it: the
+     * checks in tests/browser include what TinyMCE itself does.
+     */
+    private function saveInEditor(string $content): string
+    {
+        if (!HTMLEditorConfig::get_active()->getElementRuleSet()->getElementRules()) {
+            return $content;
+        }
+        $page = TestPage::create();
+        // The value is set when the page is opened, and again from what is sent when it's saved
+        $field = HTMLEditorField::create('Content')->setValue($content);
+        $field->setValue($field->getValue())->saveInto($page);
+        return $page->Content;
+    }
+
+    /**
+     * Replace the handlers of shortcodes with ones that only take note of being called.
+     */
+    private function watchShortcodes(): \ArrayObject
+    {
+        $calls = new \ArrayObject();
+        foreach (array_keys($this->shortcodes) as $name) {
+            ShortcodeParser::get('default')->register($name, function ($attributes) use ($name, $calls) {
+                $calls[] = trim($name . ' ' . ($attributes['alt'] ?? ''));
+                return 'called';
+            });
+        }
+        return $calls;
+    }
+
+    /**
+     * Text the way it's read, without the characters which can't be seen.
+     */
+    private function readable(string $html): string
+    {
+        return str_replace("\u{2060}", '', html_entity_decode(strip_tags($html)));
     }
 
     private function assertLinksWork(string $content): void
@@ -169,6 +279,11 @@ class ImportedContentTest extends SapphireTest
         $document = new DOMDocument();
         $document->loadHTML('<?xml encoding="UTF-8"><body>' . $content . '</body>', LIBXML_NOERROR);
         return new DOMXPath($document);
+    }
+
+    private function createImageFile(string $name): void
+    {
+        imagepng(imagecreatetruecolor(2, 2), $this->dir . '/output/' . $name);
     }
 
     /**
