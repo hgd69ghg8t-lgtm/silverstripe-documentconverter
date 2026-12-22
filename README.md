@@ -9,7 +9,6 @@ Imports Word documents into Silverstripe CMS pages, including headings, tables a
 
 - Supports Silverstripe CMS 6 and PHP 8.3+. CMS 5 is no longer supported.
 - Import options, upload errors, image imports and replacing old subpages now work correctly.
-- Works without the Common Web Platform (CWP), using your own conversion service.
 
 ## What you need
 
