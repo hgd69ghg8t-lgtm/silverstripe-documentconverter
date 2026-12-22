@@ -107,6 +107,22 @@ class ImportedContentTest extends SapphireTest
         $this->assertCount(5, $xpath->query('//p'), 'Empty paragraphs are still removed');
     }
 
+    #[DataProvider('provideEditor')]
+    public function testIdsAreKeptOnWhateverLinksCanLeadTo(string $editor)
+    {
+        $this->useEditor($editor);
+        $content = $this->import(
+            '<p id="doc-p">P</p><ol><li id="doc-li">Li</li></ol><blockquote id="doc-quote"><p>Q</p></blockquote>'
+            . '<table id="doc-table"><tr><th id="doc-th">Th</th></tr><tr><td id="doc-td">Td</td></tr></table>'
+        )->Content;
+
+        $xpath = $this->parse($content);
+        $ids = ['doc-p' => 'p', 'doc-li' => 'li', 'doc-quote' => 'blockquote', 'doc-table' => 'table'];
+        foreach ($ids + ['doc-th' => 'th', 'doc-td' => 'td'] as $id => $element) {
+            $this->assertCount(1, $xpath->query("//{$element}[@id='$id']"), "$id in $content");
+        }
+    }
+
     /**
      * Use the rules of the TinyMCE editor ("cms"), or an editor which doesn't say what it allows.
      */
