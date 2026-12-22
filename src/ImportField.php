@@ -2,7 +2,6 @@
 
 namespace SilverStripe\DocumentConverter;
 
-use DOMAttr;
 use DOMDocument;
 use DOMElement;
 use DOMXPath;
@@ -498,20 +497,18 @@ class ImportField extends UploadField
             } else {
                 $htmlValue = Injector::inst()->create(HTMLValue::class, $page->Content);
                 $node = $htmlValue->getBody()?->firstChild;
-                $h1 = $h2 = 1;
+                $counts = ['h1' => 0, 'h2' => 0];
                 while ($node) {
-                    if ($node instanceof DOMElement && $node->tagName == 'h1') {
-                        $content .= '<li><a href="#h1.' . $h1 . '">' .
+                    if ($node instanceof DOMElement && isset($counts[$node->tagName])) {
+                        $number = ++$counts[$node->tagName];
+                        // Links in the content may already lead to the heading by the id it has
+                        if ($node->getAttribute('id') === '') {
+                            $node->setAttribute('id', $node->tagName . '.' . $number);
+                        }
+                        $content .= ($node->tagName === 'h2' ? '<li class="menu-h2">' : '<li>') .
+                            '<a href="#' . Convert::raw2att($node->getAttribute('id')) . '">' .
                             Convert::raw2xml($this->getHeadingText($node)) .
                             '</a></li>';
-                        $node->setAttributeNode(new DOMAttr("id", "h1.".$h1));
-                        $h1++;
-                    } elseif ($node instanceof DOMElement && $node->tagName == 'h2') {
-                        $content .= '<li class="menu-h2"><a href="#h2.' . $h2 . '">' .
-                            Convert::raw2xml($this->getHeadingText($node)) .
-                            '</a></li>';
-                        $node->setAttributeNode(new DOMAttr("id", "h2.".$h2));
-                        $h2++;
                     }
                     $node = $node->nextSibling;
                 }

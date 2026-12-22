@@ -123,6 +123,23 @@ class ImportedContentTest extends SapphireTest
         }
     }
 
+    #[DataProvider('provideEditor')]
+    public function testTableOfContentsKeepsTheIdsOfHeadings(string $editor)
+    {
+        $this->useEditor($editor);
+        $content = $this->import(
+            '<p><a href="#doc-_Toc123">See two</a></p><h1>One</h1><h1 id="doc-_Toc123">Two</h1>'
+            . '<h2 id="doc-_Toc456">Three</h2><h2>Four</h2>',
+            ['IncludeTOC' => 1]
+        )->Content;
+
+        $this->assertStringContainsString('<a href="#h1.1">One</a>', $content);
+        $this->assertStringContainsString('<a href="#doc-_Toc123">Two</a>', $content);
+        $this->assertStringContainsString('<a href="#doc-_Toc456">Three</a>', $content);
+        $this->assertStringContainsString('<a href="#h2.2">Four</a>', $content);
+        $this->assertLinksWork($content);
+    }
+
     /**
      * Use the rules of the TinyMCE editor ("cms"), or an editor which doesn't say what it allows.
      */
@@ -136,6 +153,15 @@ class ImportedContentTest extends SapphireTest
             HTMLEditorConfig::set_config($editor, new TextAreaConfig());
         }
         HTMLEditorConfig::set_active_identifier($editor);
+    }
+
+    private function assertLinksWork(string $content): void
+    {
+        $xpath = $this->parse($content);
+        foreach ($xpath->query('//a[starts-with(@href, "#")]') as $link) {
+            $id = substr($link->getAttribute('href'), 1);
+            $this->assertCount(1, $xpath->query("//*[@id='$id']"), "$id in $content");
+        }
     }
 
     private function parse(string $content): DOMXPath

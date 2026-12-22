@@ -90,7 +90,7 @@ class ImportField extends UploadField
      * @config
      */
     private static array $fallback_valid_elements = [
-        'p' => [],
+        'p' => ['id'],
         'br' => [],
         'h1' => ['id'],
         'h2' => ['id'],
@@ -106,26 +106,26 @@ class ImportField extends UploadField
         's' => [],
         'sub' => [],
         'sup' => [],
-        'blockquote' => [],
+        'blockquote' => ['id'],
         'pre' => [],
         'code' => [],
         'hr' => [],
         'ul' => [],
         'ol' => ['start', 'type'],
-        'li' => [],
+        'li' => ['id'],
         'dl' => [],
         'dt' => [],
         'dd' => [],
         'a' => ['href', 'title', 'id', 'name'],
         'img' => ['src', 'alt', 'title', 'width', 'height'],
-        'table' => [],
+        'table' => ['id'],
         'caption' => [],
         'thead' => [],
         'tbody' => [],
         'tfoot' => [],
         'tr' => [],
-        'th' => ['colspan', 'rowspan', 'scope'],
-        'td' => ['colspan', 'rowspan'],
+        'th' => ['colspan', 'rowspan', 'scope', 'id'],
+        'td' => ['colspan', 'rowspan', 'id'],
     ];
 
     /**
