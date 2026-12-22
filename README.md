@@ -22,6 +22,20 @@ You will need to set the following three environment variables:
 
 **Note:** This module is primarily designed for Common Web Platform (CWP) clients. There will be additional setup required to use this module as intended, if you are not using the CWP government edition.
 
+### Using a custom importer
+
+Documents are converted by `SilverStripe\DocumentConverter\ServiceConnector`. You can use a different class by setting the `importer_class` configuration:
+
+```yml
+SilverStripe\DocumentConverter\ImportField:
+  importer_class: App\MyImporter
+```
+
+If your class doesn't extend `ServiceConnector` it must implement these methods:
+- `import()`: returns the converted HTML, or an array with an `error` key.
+- `getOutputDir()`: returns the directory which image paths in the HTML are relative to, or `null` if there are no images.
+- `cleanup()`: removes any temporary files. Called once the import has been processed.
+
 ## User Guide
 
 For usage instructions see the [User guide](docs/en/userguide/index.md).

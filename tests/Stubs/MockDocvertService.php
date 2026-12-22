@@ -7,8 +7,13 @@ use SilverStripe\DocumentConverter\ServiceConnector;
 
 class MockDocvertService extends ServiceConnector implements TestOnly
 {
+    public static string|array $result = '<h1>Fake document</h1><p>For testing purposes.</p>';
+
+    public static ?string $dir = null;
+
     public function import()
     {
-        return '<h1>Fake document</h1><p>For testing purposes.</p>';
+        $this->outputDir = self::$dir;
+        return self::$result;
     }
 }

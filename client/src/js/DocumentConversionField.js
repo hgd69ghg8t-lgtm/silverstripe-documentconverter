@@ -1,44 +1,50 @@
-/* global jQuery */
-jQuery.entwine('documentimport', ($) => {
-  $('div.documentimport').entwine({
-    /**
-     * Trigger page reload after the document has been imported.
-     */
-    onfileuploaddone(e, data) {
-      const responseText = data.jqXHR.responseText;
-      const responseJSON = JSON.parse(responseText);
+/* global window */
+import jQuery from 'jquery';
+import React from 'react';
+import Injector from 'lib/Injector';
 
-      const error = responseJSON[0].error;
+// Name of the ImportField in SilverStripe\DocumentConverter\SettingsField
+const FIELD_NAME = 'ImportedFromFile';
 
-      if (!error) {
-        // Update the tree - LeftAndMain.Tree/updateNodesFromServer doesn't handle children being added or removed
-        const pageID = $('#Form_EditForm_ID').val();
-        $('.cms-tree').jstree('refresh', $(`#record-${pageID}`));
+const getSetting = (name) => jQuery(`:input[name="DocumentConversionSettings-${name}"]`);
 
-        // Then reload the page, suppressing change warnings. Ideally this should wait till tree refresh done.
-        $('.cms-edit-form').removeClass('changed');
-        $('.cms-container').entwine('.ss').loadPanel(document.location.href, null, null, true);
-      }
-    },
+/**
+ * Submit the import options along with the document.
+ */
+const updateFormData = (formData) => {
+  ['SplitHeader', 'ChosenFolderID'].forEach((name) => {
+    formData.append(name, getSetting(name).val() || 0);
+  });
+  ['KeepSource', 'PublishPages', 'IncludeTOC'].forEach((name) => {
+    formData.append(name, getSetting(name).prop('checked') ? 1 : 0);
+  });
+};
 
-    /**
-     * Inject additional parameters.
-     */
-    onfileuploadsubmit(e, data) {
-      const form = this.closest('form');
-      const field = this.closest('.documentimport');
+/**
+ * Show the imported content once the document has been converted.
+ */
+const reloadPage = () => {
+  // Update the tree - LeftAndMain.Tree/updateNodesFromServer doesn't handle children being added or removed
+  const pageID = jQuery('#Form_EditForm_ID').val();
+  const tree = jQuery('.cms-tree');
+  if (tree.length) {
+    tree.jstree('refresh', jQuery(`#record-${pageID}`));
+  }
 
-      data.formData = $.extend(data.formData, {
-        // Re-add the original fields (this call unfortunately overrides the orignal formData option).
-        SecurityID: form.find(':input[name=SecurityID]').val(),
-        ID: form.find(':input[name=ID]').val(),
-        // Add custom option fields.
-        SplitHeader: field.find('[name=DocumentImportField-SplitHeader]').val(),
-        KeepSource: field.find('[name="DocumentImportField-KeepSource"]').prop('checked') ? 1 : 0,
-        ChosenFolderID: field.find('[name=DocumentImportField-ChosenFolderID]').val(),
-        PublishPages: field.find('[name="DocumentImportField-PublishPages"]').prop('checked') ? 1 : 0,
-        IncludeTOC: field.find('[name="DocumentImportField-IncludeTOC"]').prop('checked') ? 1 : 0
-      });
-    }
+  // Then reload the page, suppressing change warnings. Ideally this should wait till tree refresh done.
+  jQuery('.cms-edit-form').removeClass('changed');
+  jQuery('.cms-container').entwine('.ss').loadPanel(window.location.href, '', {}, true);
+};
+
+const documentImportDropzone = (AssetDropzone) => function DocumentImportDropzone(props) {
+  if (props.name !== FIELD_NAME || !getSetting('SplitHeader').length) {
+    return <AssetDropzone {...props} />;
+  }
+  return <AssetDropzone {...props} updateFormData={updateFormData} onSuccess={reloadPage} />;
+};
+
+window.document.addEventListener('DOMContentLoaded', () => {
+  Injector.transform('document-import', (updater) => {
+    updater.component('AssetDropzone', documentImportDropzone, 'DocumentImportDropzone');
   });
 });

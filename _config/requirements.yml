@@ -1,0 +1,8 @@
+---
+Name: documentconverter-requirements
+After:
+  - '#assetadmin'
+---
+SilverStripe\Admin\LeftAndMain:
+  extra_requirements_javascript:
+    - 'silverstripe/documentconverter: client/dist/js/DocumentConversionField.js'

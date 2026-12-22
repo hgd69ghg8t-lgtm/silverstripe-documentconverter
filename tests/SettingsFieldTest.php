@@ -2,6 +2,7 @@
 
 namespace SilverStripe\DocumentConverter\Tests;
 
+use SilverStripe\Admin\LeftAndMain;
 use SilverStripe\Dev\SapphireTest;
 use SilverStripe\DocumentConverter\SettingsField;
 use SilverStripe\DocumentConverter\ImportField;
@@ -11,7 +12,6 @@ use SilverStripe\Forms\FieldList;
 use SilverStripe\Forms\HeaderField;
 use SilverStripe\Forms\LiteralField;
 use SilverStripe\Forms\TreeDropdownField;
-use SilverStripe\View\Requirements;
 
 class SettingsFieldTest extends SapphireTest
 {
@@ -27,14 +27,13 @@ class SettingsFieldTest extends SapphireTest
         new SettingsField(['i', 'don\'t', 'like', 'kids']);
     }
 
-    public function testFieldAddsJavascriptRequirements()
+    public function testJavascriptIsRequiredByTheCMS()
     {
-        // Start with a clean slate (no global state interference)
-        Requirements::backend()->clear();
-
-        new SettingsField();
-        $javascript = Requirements::backend()->getJavascript();
-        $this->assertNotEmpty($javascript);
+        // The JS transforms react components, so it has to be there when the CMS boots
+        $this->assertContains(
+            'silverstripe/documentconverter: client/dist/js/DocumentConversionField.js',
+            LeftAndMain::config()->get('extra_requirements_javascript')
+        );
     }
 
     public function testFieldListGeneration()
