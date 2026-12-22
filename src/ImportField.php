@@ -2,6 +2,7 @@
 
 namespace SilverStripe\DocumentConverter;
 
+use DOMAttr;
 use DOMDocument;
 use DOMElement;
 use DOMXPath;
@@ -59,6 +60,16 @@ use Tidy;
  */
 class ImportField extends UploadField
 {
+
+    /**
+     * The styles which do the same as the "type" attribute of a list.
+     */
+    private const LIST_STYLES = [
+        'a' => 'lower-alpha',
+        'A' => 'upper-alpha',
+        'i' => 'lower-roman',
+        'I' => 'upper-roman',
+    ];
 
     private static $allowed_actions = ['upload'];
 
@@ -701,7 +712,8 @@ class ImportField extends UploadField
         }
 
         // Sanitise
-        $santiser = Injector::inst()->create(HTMLEditorSanitiser::class, $this->getSanitiserConfig());
+        $config = $this->getSanitiserConfig();
+        $santiser = Injector::inst()->create(HTMLEditorSanitiser::class, $this->getImportConfig($config));
         $santiser->sanitise($htmlValue);
 
         // Load in the HTML
@@ -769,6 +781,8 @@ class ImportField extends UploadField
             'self::h5',
             'self::h6',
         ];
+        $this->keepListNumbering($xpath, $config->getElementRuleSet());
+
         // Remove a bunch of unwanted elements
         $clean = [
             // Empty paragraphs
@@ -876,6 +890,72 @@ class ImportField extends UploadField
             $ruleSet->addElementRule($rule);
         }
         return (new TextAreaConfig())->setElementRuleSet($ruleSet);
+    }
+
+    /**
+     * Get the rules an import is sanitised with: those of the editor, and what's needed from a document to give it
+     * the form which the editor allows. The rules of the editor itself stay as they are.
+     */
+    private function getImportConfig(HTMLEditorConfig $config): HTMLEditorConfig
+    {
+        $editorRules = $config->getElementRuleSet();
+        $ruleSet = new HTMLEditorRuleSet();
+        foreach ($editorRules->getGlobalRule()->getAttributeRules() as $attributeRule) {
+            $ruleSet->getGlobalRule()->addAttributeRule($attributeRule);
+        }
+        foreach ($editorRules->getElementRules() as $rule) {
+            // Rules belong to one set, and aren't shared with it
+            $rule = clone $rule;
+            if ($rule->getName() === 'ol') {
+                // See keepListNumbering()
+                $rule->addAttributeRule(new HTMLEditorAttributeRule('start'));
+                $rule->addAttributeRule(new HTMLEditorAttributeRule('type'));
+            }
+            $ruleSet->addElementRule($rule);
+        }
+        foreach ($editorRules->getElementSubstitutionRules() as $from => $to) {
+            $ruleSet->addElementSubstitutionRule($from, $to);
+        }
+        return (new TextAreaConfig())->setElementRuleSet($ruleSet);
+    }
+
+    /**
+     * Whether the rules of an editor allow an attribute on an element.
+     */
+    private function isAttributeAllowed(HTMLEditorRuleSet $rules, string $element, string $attribute): bool
+    {
+        return (bool)$rules->getRuleForElement($element)?->isAttributeAllowed(new DOMAttr($attribute, 'x'));
+    }
+
+    /**
+     * Keep the number which lists start at, and whether they have numbers or letters.
+     *
+     * Editors often don't allow the attributes for that, and remove them the next time the page is saved. If so, the
+     * lists are also given styles with the same effect, which stay. The first number is a style of the first item, as
+     * browsers ignore it for the list.
+     */
+    private function keepListNumbering(DOMXPath $xpath, HTMLEditorRuleSet $rules): void
+    {
+        foreach (iterator_to_array($xpath->query('//ol')) as $list) {
+            $start = $list->getAttribute('start');
+            if (!preg_match('/^-?\d{1,9}$/', $start) || (int)$start === 1) {
+                $list->removeAttribute('start');
+            } elseif (!$this->isAttributeAllowed($rules, 'ol', 'start')
+                && $this->isAttributeAllowed($rules, 'li', 'style')
+            ) {
+                $item = $xpath->query('li[1]', $list)->item(0);
+                $item?->setAttribute('style', 'counter-set: list-item ' . (int)$start . ';');
+            }
+
+            $style = ImportField::LIST_STYLES[$list->getAttribute('type')] ?? null;
+            if (!$style) {
+                $list->removeAttribute('type');
+            } elseif (!$this->isAttributeAllowed($rules, 'ol', 'type')
+                && $this->isAttributeAllowed($rules, 'ol', 'style')
+            ) {
+                $list->setAttribute('style', 'list-style-type: ' . $style . ';');
+            }
+        }
     }
 
     /**

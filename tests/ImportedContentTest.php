@@ -151,6 +151,50 @@ class ImportedContentTest extends SapphireTest
         $this->assertLinksWork($content);
     }
 
+    #[DataProvider('provideEditor')]
+    public function testNumberingOfListsIsKept(string $editor)
+    {
+        $this->useEditor($editor);
+        $rules = HTMLEditorConfig::get_active()->getElementRuleSet();
+        $page = $this->import(
+            '<ol start="4"><li>Four</li><li>Five</li></ol><ol type="a"><li>A</li></ol>'
+            . '<ol start="3" type="I" onclick="alert(1)"><li>Three</li></ol>'
+            . '<ol start="x" type="square"><li>One</li></ol><ol><li>Plain</li></ol>'
+        );
+        $check = function (string $content, bool $attributes) use ($editor) {
+            $lists = $this->parse($content)->query('//ol');
+            $this->assertCount(5, $lists, $content);
+            if ($attributes) {
+                $this->assertSame('4', $lists->item(0)->getAttribute('start'));
+                $this->assertSame('a', $lists->item(1)->getAttribute('type'));
+                $this->assertSame('3', $lists->item(2)->getAttribute('start'));
+                $this->assertSame('I', $lists->item(2)->getAttribute('type'));
+            }
+            if ($editor === 'cms') {
+                // The editor removes the attributes again, but not styles which do the same
+                $style = fn (int $list, bool $item = false) => ($item
+                    ? $lists->item($list)->getElementsByTagName('li')->item(0)
+                    : $lists->item($list))->getAttribute('style');
+                $this->assertSame('counter-set: list-item 4;', $style(0, true));
+                $this->assertSame('list-style-type: lower-alpha;', $style(1));
+                $this->assertSame('list-style-type: upper-roman;', $style(2));
+                $this->assertSame('counter-set: list-item 3;', $style(2, true));
+            } else {
+                $this->assertStringNotContainsString('style=', $content);
+            }
+            $this->assertStringNotContainsString('onclick', $content);
+            foreach ([3, 4] as $plain) {
+                $this->assertCount(0, $lists->item($plain)->attributes);
+            }
+        };
+        $check($page->Content, true);
+        if ($editor === 'cms') {
+            $check($this->saveInEditor($page->Content), false);
+        }
+        // The rules for everything else are as they were
+        $this->assertEquals($rules, HTMLEditorConfig::get_active()->getElementRuleSet());
+    }
+
     public static function provideShortcodeText(): array
     {
         $cases = [
