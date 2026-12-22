@@ -25,9 +25,11 @@ use SilverStripe\Forms\HTMLEditor\HTMLEditorSanitiser;
 use SilverStripe\Forms\HTMLEditor\TextAreaConfig;
 use SilverStripe\Versioned\Versioned;
 use SilverStripe\Model\List\SS_List;
+use SilverStripe\ORM\DB;
 use SilverStripe\ORM\DataObject;
 use SilverStripe\ORM\DataObjectInterface;
 use SilverStripe\View\Parsers\HTMLValue;
+use Throwable;
 use Tidy;
 
 /**
@@ -135,6 +137,19 @@ class ImportField extends UploadField
      * IDs of the child pages which have been written by the current import.
      */
     private array $writtenChildIDs = [];
+
+    /**
+     * Files which have been stored by the current import. They're removed again if it fails.
+     *
+     * @var File[]
+     */
+    private array $storedFiles = [];
+
+    /**
+     * The file of the document which the current import discarded: its "Filename", "Hash" and "Visibility", and
+     * the "Path" of a copy of it.
+     */
+    private ?array $discardedAsset = null;
 
     public function __construct($name, $title = null, ?SS_List $items = null)
     {
@@ -262,42 +277,63 @@ class ImportField extends UploadField
         $publishPages = $request->postVar('PublishPages') && $this->form->getRecord()->canPublish();
         $includeTOC = (bool)$request->postVar('IncludeTOC');
 
-        // Process the document and write the page.
+        // Process the document and write the page. Either all of it happens or none of it: pages which were
+        // written or archived before something failed are put back, and files which were stored are removed.
+        $this->storedFiles = [];
+        $this->discardedAsset = null;
         try {
-            $importResult = $this->importFromPOST($tmpfile, $splitHeader, $publishPages, $chosenFolderID);
-            if (is_array($importResult) && isset($importResult['error'])) {
-                return $this->errorResponse($importResult['error']);
-            }
-
-            // The document is only kept once it has been imported, so that failed imports don't leave files behind.
-            $page = $this->form->getRecord();
-            $this->discardPreviousDocument($publishPages);
-            $preservedDocument = null;
-            $changed = false;
-            if ($keepSource) {
-                $preservedDocument = $this->preserveSourceDocument($tmpfile, $chosenFolderID);
-                if (!$preservedDocument) {
-                    $errors = $upload->getErrors();
-                    $upload->clearErrors();
-                    return $this->errorResponse(implode(' ', $errors));
+            DB::get_conn()->withTransaction(function () use (
+                $tmpfile,
+                $splitHeader,
+                $keepSource,
+                $chosenFolderID,
+                $publishPages,
+                $includeTOC,
+                $upload
+            ) {
+                $importResult = $this->importFromPOST($tmpfile, $splitHeader, $publishPages, $chosenFolderID);
+                if (is_array($importResult) && isset($importResult['error'])) {
+                    // Thrown rather than returned, so that anything which was written is undone
+                    throw new ValidationException($importResult['error']);
                 }
-                $changed = true;
-            } elseif ($page->ImportedFromFileID) {
-                // The page no longer has the content of the document which was kept by an earlier import
-                $page->ImportedFromFileID = 0;
-                $page->write();
-                $changed = true;
-            }
 
-            if ($includeTOC) {
-                $this->writeTOC($publishPages, $preservedDocument);
-            } elseif ($changed && $publishPages) {
-                // The page has changed since it was published by the import
-                $page->publishRecursive();
-            }
+                // The document is only kept once it has been imported, so that failed imports don't leave files
+                // behind.
+                $page = $this->form->getRecord();
+                $this->discardPreviousDocument($publishPages);
+                $preservedDocument = null;
+                $changed = false;
+                if ($keepSource) {
+                    $preservedDocument = $this->preserveSourceDocument($tmpfile, $chosenFolderID);
+                    if (!$preservedDocument) {
+                        $errors = $upload->getErrors();
+                        $upload->clearErrors();
+                        throw new ValidationException(implode(' ', $errors));
+                    }
+                    $changed = true;
+                } elseif ($page->ImportedFromFileID) {
+                    // The page no longer has the content of the document which was kept by an earlier import
+                    $page->ImportedFromFileID = 0;
+                    $page->write();
+                    $changed = true;
+                }
+
+                if ($includeTOC) {
+                    $this->writeTOC($publishPages, $preservedDocument);
+                } elseif ($changed && $publishPages) {
+                    // The page has changed since it was published by the import
+                    $page->publishRecursive();
+                }
+            });
         } catch (ValidationException $e) {
+            $this->undoFileChanges();
             return $this->errorResponse($e->getMessage());
+        } catch (Throwable $e) {
+            $this->undoFileChanges();
+            throw $e;
         }
+        $this->storedFiles = [];
+        $this->removeDiscardedCopy();
 
         // Don't include an "error" key here, UploadField treats its presence as a failed upload.
         return $this->jsonResponse([[
@@ -305,6 +341,43 @@ class ImportField extends UploadField
             'size' => $tmpfile['size'] ?? null,
             'type' => $tmpfile['type'] ?? null,
         ]]);
+    }
+
+    /**
+     * Put the stored files back the way they were before an import that failed. The database changes of the
+     * import have already been undone, which the file store isn't part of.
+     */
+    private function undoFileChanges(): void
+    {
+        // The records of the files which the import stored are gone
+        foreach ($this->storedFiles as $file) {
+            $file->deleteFile();
+        }
+        $this->storedFiles = [];
+
+        // The record of the document which the import discarded is back, so put its file back as well
+        $asset = $this->discardedAsset;
+        if ($asset) {
+            Injector::inst()->get(AssetStore::class)->setFromLocalFile(
+                $asset['Path'],
+                $asset['Filename'],
+                $asset['Hash'],
+                null,
+                ['conflict' => AssetStore::CONFLICT_OVERWRITE, 'visibility' => $asset['Visibility']]
+            );
+        }
+        $this->removeDiscardedCopy();
+    }
+
+    /**
+     * Remove the copy which was made of the document that the import discarded.
+     */
+    private function removeDiscardedCopy(): void
+    {
+        if ($this->discardedAsset && is_file($this->discardedAsset['Path'])) {
+            unlink($this->discardedAsset['Path']);
+        }
+        $this->discardedAsset = null;
     }
 
     /**
@@ -342,6 +415,24 @@ class ImportField extends UploadField
             }
         }
 
+        // If the rest of the import fails, the record of the document comes back with the other database changes.
+        // Its file wouldn't, so a copy is kept until the import has happened - see undoFileChanges().
+        $stream = $document->getStream();
+        $path = tempnam(TEMP_PATH, 'documentconverter');
+        if (is_resource($stream) && $path && file_put_contents($path, $stream) !== false) {
+            $this->discardedAsset = [
+                'Path' => $path,
+                'Filename' => $document->getFilename(),
+                'Hash' => $document->getHash(),
+                'Visibility' => $document->getVisibility(),
+            ];
+        } elseif ($path) {
+            unlink($path);
+        }
+        if (is_resource($stream)) {
+            fclose($stream);
+        }
+
         $document->doArchive();
     }
 
@@ -373,6 +464,8 @@ class ImportField extends UploadField
         if (!$this->getUpload()->loadIntoFile($tmpfile, $file, $folder ? $folder->getFilename() : false)) {
             return null;
         }
+
+        $this->storedFiles[] = $file;
 
         $page = $this->form->getRecord();
         $page->ImportedFromFileID = $file->ID;
@@ -793,6 +886,7 @@ class ImportField extends UploadField
                     ['conflict' => AssetStore::CONFLICT_RENAME]
                 );
                 $image->write();
+                $this->storedFiles[] = $image;
             }
 
             $shortcode = sprintf('[image src="%s" id="%d"', $image->getURL(), $image->ID);

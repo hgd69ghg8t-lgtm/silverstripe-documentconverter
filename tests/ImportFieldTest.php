@@ -2,8 +2,11 @@
 
 namespace SilverStripe\DocumentConverter\Tests;
 
+use FilesystemIterator;
 use Page;
 use PHPUnit\Framework\Attributes\DataProvider;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
 use SilverStripe\Assets\Dev\TestAssetStore;
 use SilverStripe\Assets\File;
 use SilverStripe\Assets\Filesystem;
@@ -16,6 +19,7 @@ use SilverStripe\Control\HTTPResponse;
 use SilverStripe\Control\Session;
 use SilverStripe\Dev\SapphireTest;
 use SilverStripe\DocumentConverter\ImportField;
+use SilverStripe\DocumentConverter\Tests\Stubs\FailingWriteExtension;
 use SilverStripe\DocumentConverter\Tests\Stubs\MockDocvertService;
 use SilverStripe\DocumentConverter\Tests\Stubs\TestPage;
 use SilverStripe\Forms\FieldList;
@@ -28,6 +32,10 @@ class ImportFieldTest extends SapphireTest
 {
     protected static $extra_dataobjects = [
         TestPage::class,
+    ];
+
+    protected static $required_extensions = [
+        Page::class => [FailingWriteExtension::class],
     ];
 
     protected $usesDatabase = true;
@@ -56,6 +64,8 @@ class ImportFieldTest extends SapphireTest
 
     protected function tearDown(): void
     {
+        FailingWriteExtension::$failingTitle = null;
+        FailingWriteExtension::$failingContent = null;
         Filesystem::removeFolder($this->dir);
         MockDocvertService::$dir = null;
         HTMLEditorConfig::set_active_identifier($this->editorConfig);
@@ -510,6 +520,73 @@ class ImportFieldTest extends SapphireTest
         $this->assertSame(0, (int)$this->reload($page)->ImportedFromFileID);
     }
 
+    public function testFailedImportChangesNothing()
+    {
+        $page = $this->createPage();
+        $old = $this->createChild($page, 'Old');
+        $old->publishSingle();
+        $this->createImageFile($this->dir . '/output/picture.png');
+        MockDocvertService::$result = '<p>Intro</p><h1>One</h1><p>First <img src="picture.png" alt="" /></p>'
+            . '<h1>Two</h1><p>Second</p>';
+        FailingWriteExtension::$failingTitle = 'Two';
+        $response = $this->import($page, ['SplitHeader' => 1, 'PublishPages' => 1, 'KeepSource' => 1]);
+
+        $this->assertSame(400, $response->getStatusCode());
+        $this->assertSame('This page cannot be written', json_decode($response->getBody(), true)['message']['value']);
+        // The main page and the first section were written before the import failed
+        $page = $this->reload($page);
+        $this->assertStringContainsString('pre-import', $page->Content);
+        $this->assertFalse($page->isPublished());
+        $this->assertSame(['Old'], $page->AllChildren()->column('Title'));
+        $this->assertTrue($this->reload($old)->isPublished());
+        // The picture which was stored for the first section is gone, and not only its record
+        $this->assertSame(0, File::get()->count());
+        $this->assertSame([], $this->storedFiles());
+    }
+
+    public function testFailedImportKeepsThePreviousDocument()
+    {
+        foreach ([false, true] as $published) {
+            $page = $this->createPage();
+            // The document is published with the page when the page links to it, which the table of contents does
+            $options = ['KeepSource' => 1, 'IncludeTOC' => 1, 'PublishPages' => (int)$published];
+            MockDocvertService::$result = '<p>First</p>';
+            $this->import($page, $options);
+            $kept = $this->reload($page)->ImportedFromFile();
+            $this->assertTrue($kept->exists());
+            $this->assertSame($published, $kept->isPublished());
+            $visibility = $kept->getVisibility();
+
+            // The table of contents is written last, after the document of the last import has been discarded
+            MockDocvertService::$result = '<h1>One</h1><p>Second</p>';
+            FailingWriteExtension::$failingTitle = 'Parent';
+            FailingWriteExtension::$failingContent = '<p><a href="[file_link';
+            $response = $this->import($page, $options, ['name' => 'another.docx']);
+            FailingWriteExtension::$failingTitle = null;
+            FailingWriteExtension::$failingContent = null;
+
+            $this->assertSame(400, $response->getStatusCode(), $response->getBody());
+            $page = $this->reload($page);
+            $this->assertStringContainsString('First', $page->Content);
+            $this->assertSame($kept->ID, $page->ImportedFromFileID);
+            $this->assertSame([$kept->ID], File::get()->exclude('ClassName', Folder::class)->column('ID'));
+            $kept = File::get()->byID($kept->ID);
+            $this->assertTrue($kept->exists(), 'The document which was kept before is still stored');
+            $this->assertSame($published, $kept->isPublished());
+            $this->assertSame($visibility, $kept->getVisibility());
+            $this->assertSame(sha1_file(__DIR__ . '/fixtures/document.docx'), sha1($kept->getString()));
+            $this->assertCount(1, $this->storedFiles());
+
+            // It's discarded by the next import which works, and its file goes with it
+            MockDocvertService::$result = '<p>Third</p>';
+            $response = $this->import($page, ['PublishPages' => (int)$published]);
+            $this->assertSame(200, $response->getStatusCode(), $response->getBody());
+            $this->assertSame(0, File::get()->exclude('ClassName', Folder::class)->count());
+            $this->assertSame([], $this->storedFiles());
+            $this->assertSame([], glob(TEMP_PATH . '/documentconverter*'));
+        }
+    }
+
     public function testImportWithoutEditorRules()
     {
         // This is the default when there's no WYSIWYG editor module. It doesn't allow any elements.
@@ -532,6 +609,26 @@ class ImportFieldTest extends SapphireTest
         $this->assertStringContainsString('<p>First [image src=', $content);
         $this->assertStringContainsString('<td colspan="2">Cell</td>', $content);
         $this->assertStringNotContainsString('onclick', $content);
+    }
+
+    /**
+     * The files which are in the asset store, published or not.
+     */
+    private function storedFiles(): array
+    {
+        $files = [];
+        $base = TestAssetStore::base_path();
+        if (is_dir($base)) {
+            $iterator = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($base, FilesystemIterator::SKIP_DOTS)
+            );
+            foreach ($iterator as $file) {
+                if ($file->isFile() && !str_starts_with($file->getFilename(), '.')) {
+                    $files[] = $file->getPathname();
+                }
+            }
+        }
+        return $files;
     }
 
     private function createImageFile(string $path): void
