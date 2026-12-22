@@ -15,4 +15,4 @@ jobs:
       actions: write
       contents: read
       pull-requests: read
-    uses: silverstripe/gha-ci/.github/workflows/ci.yml@v1
+    uses: silverstripe/gha-ci/.github/workflows/ci.yml@v3
