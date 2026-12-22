@@ -9,6 +9,9 @@ Imports Word documents into Silverstripe CMS pages, including headings, tables a
 
 - Supports Silverstripe CMS 6 and PHP 8.3+. CMS 5 is no longer supported.
 - Import options, upload errors, image imports and replacing old subpages now work correctly.
+- Only real uploads of `.doc` and `.docx` files are sent to the conversion service.
+- Table of contents links, and the link to the kept document, keep working once the pages are published.
+- Another document can be imported into a page after keeping the original of an earlier one.
 
 ## What you need
 
@@ -104,6 +107,20 @@ Start it from that directory, and leave it running while you import documents:
 ```sh
 php -d upload_max_filesize=50M -d post_max_size=50M -S 127.0.0.1:8090 converter.php
 ```
+
+If an import fails, the CMS only shows a general message. The cause (e.g. the response status of the service) is logged as a warning, so check your site's error log.
+
+## Configuration
+
+Only `.doc` and `.docx` files can be imported. If your conversion service supports other formats, allow them in your YAML config. The format also has to be in `SilverStripe\Assets\File.allowed_extensions` for "Keep the original document" to work.
+
+```yml
+SilverStripe\DocumentConverter\ImportField:
+  allowed_extensions:
+    rtf: true
+```
+
+Imported content is limited to the elements and attributes your HTML editor allows. If there's no editor module installed, `fallback_valid_elements` on `SilverStripe\DocumentConverter\ImportField` is used instead.
 
 To connect to a different kind of service, set `importer_class` on `SilverStripe\DocumentConverter\ImportField` to your own subclass of `SilverStripe\DocumentConverter\ServiceConnector`, and override `import()`.
 

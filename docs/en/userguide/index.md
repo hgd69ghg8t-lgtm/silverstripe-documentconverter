@@ -15,6 +15,8 @@ Please note that the import process will replace the content of the page your ar
 
 ![Document converter import tab interface](_images/interface.png)
 
+Documents need to be in the `.doc` or `.docx` format, unless your website has been set up to allow others.
+
 If you upload the document straight away the simplest scenario will be executed:
 
  * The content of the main page will be replaced by the imported markup
@@ -29,8 +31,9 @@ The interface will allow you to fine tune your import options. Import will start
   replace the existing children pages completely. The initial part of the document until the
   first header occurrence will be added to the main page instead.
 * *Keep the original document*: prevents the removal of the uploaded document. The document will become
-  available in the *Files* section of the CMS. Also, if the TOC has been enabled, the link will be
-  automatically added to the main page.
+  available in the *Files* section of the CMS, and the *Import* tab will show which document the page was
+  last imported from. Also, if the TOC has been enabled, the link will be automatically added to the main page,
+  and the document will be published along with the page.
 * *Choose a folder to save this file*: asset directory to be used for storing the original document and the
   image files that came along with the document.
 * *Replace this page with a Table of Contents*: will generate the Table of Contents and replace the main page
