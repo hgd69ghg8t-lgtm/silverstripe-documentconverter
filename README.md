@@ -111,4 +111,4 @@ To connect to a different kind of service, set `importer_class` on `SilverStripe
 
 Originally created by [Silverstripe Ltd](https://www.silverstripe.org) and its [contributors](https://github.com/silverstripe/silverstripe-documentconverter/graphs/contributors). Thank you for the work this fork is built on.
 
-Released under the [BSD 3-Clause licence](LICENSE), copyright (c) 2017 Silverstripe Ltd.
+Released under the [BSD 3-Clause licence](LICENSE)
