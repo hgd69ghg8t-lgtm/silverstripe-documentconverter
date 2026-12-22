@@ -677,6 +677,7 @@ class ImportField extends UploadField
         } finally {
             $importer->cleanup();
         }
+        $this->removePlainAnchors($xpath);
 
         $remove_rules = [
             // Change any headers that contain font tags (other than font face tags) into p elements
@@ -738,8 +739,6 @@ class ImportField extends UploadField
             '//p[not(descendant-or-self::text() | descendant-or-self::img)]',
             // Empty headers
             '//*[' . implode(' | ', $headingXPath) . '][not(descendant-or-self::text() | descendant-or-self::img)]',
-            // Anchors
-            '//a[not(@href)]',
         ];
 
         foreach ($clean as $query) {
@@ -753,6 +752,11 @@ class ImportField extends UploadField
             // Then remove them all
             foreach ($nodes as $node) {
                 if ($node->parentNode) {
+                    $targets = iterator_to_array($xpath->query('.//a[@id or @name]', $node));
+                    if ($targets && !$this->moveLinkTargets($xpath, $targets, $node)) {
+                        // There's nowhere else for links to lead to
+                        continue;
+                    }
                     $node->parentNode->removeChild($node);
                 }
             }
@@ -836,6 +840,39 @@ class ImportField extends UploadField
             $ruleSet->addElementRule($rule);
         }
         return (new TextAreaConfig())->setElementRuleSet($ruleSet);
+    }
+
+    /**
+     * Remove anchors which don't lead anywhere, and which no link can lead to. What's in them is kept.
+     */
+    private function removePlainAnchors(DOMXPath $xpath): void
+    {
+        $anchors = $xpath->query('//a[not(@href) and not(string(@id)) and not(string(@name))]');
+        foreach (iterator_to_array($anchors) as $anchor) {
+            while ($anchor->firstChild) {
+                $anchor->parentNode->insertBefore($anchor->firstChild, $anchor);
+            }
+            $anchor->parentNode->removeChild($anchor);
+        }
+    }
+
+    /**
+     * Move anchors which links lead to into the next paragraph or heading, as what they're in is going to be removed.
+     *
+     * @param DOMElement[] $targets
+     * @return bool False if there's nothing to move them to.
+     */
+    private function moveLinkTargets(DOMXPath $xpath, array $targets, DOMElement $from): bool
+    {
+        $next = $xpath->query('following::*[self::p or self::h1 or self::h2 or self::h3 or self::h4 or self::h5'
+            . ' or self::h6 or self::li or self::td or self::th][1]', $from)->item(0);
+        if (!$next) {
+            return false;
+        }
+        foreach (array_reverse($targets) as $target) {
+            $next->insertBefore($target, $next->firstChild);
+        }
+        return true;
     }
 
     /**
