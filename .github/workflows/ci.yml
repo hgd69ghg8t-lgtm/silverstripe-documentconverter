@@ -5,7 +5,14 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions: {}
+
 jobs:
   ci:
     name: CI
+    # Required by the reusable workflow. The default token doesn't include these in all repositories.
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
     uses: silverstripe/gha-ci/.github/workflows/ci.yml@v1
