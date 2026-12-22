@@ -3,8 +3,10 @@
 namespace SilverStripe\DocumentConverter;
 
 use SilverStripe\Assets\File;
+use SilverStripe\Core\Convert;
 use SilverStripe\Core\Extension;
 use SilverStripe\Forms\FieldList;
+use SilverStripe\Forms\LiteralField;
 
 /**
  * @method File ImportedFromFile()
@@ -34,5 +36,23 @@ class PageExtension extends Extension
             _t(__CLASS__ . '.ImportTab', 'Import')
         );
         $fields->addFieldToTab('Root.Import', SettingsField::create());
+
+        // Show which document was kept by the last import
+        $document = $this->getOwner()->ImportedFromFile();
+        if ($document && $document->isInDB()) {
+            $name = Convert::raw2xml($document->Name);
+            $link = $document->getCMSEditLink();
+            if ($link) {
+                $name = '<a href="' . Convert::raw2att($link) . '">' . $name . '</a>';
+            }
+            $fields->addFieldToTab('Root.Import', LiteralField::create(
+                'ImportedFromFileInfo',
+                '<p class="form__field-description">' . _t(
+                    __CLASS__ . '.ImportedFrom',
+                    'This page was last imported from {document}.',
+                    ['document' => $name]
+                ) . '</p>'
+            ));
+        }
     }
 }

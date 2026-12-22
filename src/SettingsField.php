@@ -8,7 +8,6 @@ use SilverStripe\Forms\CheckboxField;
 use SilverStripe\Forms\CompositeField;
 use SilverStripe\Forms\DropdownField;
 use SilverStripe\Forms\FieldList;
-use SilverStripe\Forms\HeaderField;
 use SilverStripe\Forms\LiteralField;
 use SilverStripe\Forms\TreeDropdownField;
 
@@ -44,8 +43,7 @@ class SettingsField extends CompositeField
                 '<div class="alert alert-warning">' . _t(
                     __CLASS__ . '.FileWarningHeader',
                     'Warning: import will remove all content and subpages of this page.'
-                ) . '</div>',
-                4
+                ) . '</div>'
             ),
             $splitHeader = DropdownField::create(
                 'DocumentConversionSettings-SplitHeader',

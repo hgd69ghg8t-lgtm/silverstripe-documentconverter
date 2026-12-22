@@ -1,10 +1,19 @@
 en:
-  DocumentImporterField:
-    ATTACHONCESAVED2: 'Files can be attached once you have saved the record for the first time.'
   SilverStripe\AssetAdmin\Forms\UploadField:
     FIELDNOTSET: 'File information not found'
+  SilverStripe\DocumentConverter\ImportField:
+    CONFIRM_CONTENT: 'It will replace the content of this page.'
+    CONFIRM_PUBLISH: 'The changes will be published straight away.'
+    CONFIRM_SUBPAGES:
+      one: 'Its subpage will be archived.'
+      other: 'Its {count} subpages will be archived.'
+    CONFIRM_SUBPAGES_SPLIT:
+      one: 'Its subpage will be archived, unless the document has a section with the same title.'
+      other: 'Its {count} subpages will be archived, apart from those with the same title as a section of the document.'
+    CONFIRM_TITLE: 'Import this document?'
   SilverStripe\DocumentConverter\PageExtension:
     ImportTab: Import
+    ImportedFrom: 'This page was last imported from {document}.'
     has_one_ImportedFromFile: 'Imported from file'
   SilverStripe\DocumentConverter\ServiceConnector:
     PROCESSFAILED: 'Could not process document, please double-check you uploaded a .doc or .docx format.'
@@ -20,12 +29,3 @@ en:
     'No': 'no'
     SplitHeader: 'Split document into pages'
     publishPages: 'Publish modified pages (not recommended unless you are sure about the conversion outcome)'
-  UploadField:
-    ATTACHFILE: 'Attach a file'
-    ATTACHFILES: 'Attach files'
-    DROPFILE: 'drop a file'
-    DROPFILES: 'drop files'
-    FROMCOMPUTER: 'From your computer'
-    FROMCOMPUTERINFO: 'Upload from your computer'
-    STARTALL: 'Start all'
-    STARTALLINFO: 'Start all uploads'

@@ -12,14 +12,21 @@ use SilverStripe\Assets\File;
 use SilverStripe\Assets\Folder;
 use SilverStripe\Assets\Image;
 use SilverStripe\Assets\Storage\AssetStore;
-use SilverStripe\Core\Config\Config;
 use SilverStripe\Core\Convert;
 use SilverStripe\Core\Injector\Injector;
 use SilverStripe\Core\Validation\ValidationException;
 use SilverStripe\Control\HTTPRequest;
 use SilverStripe\Control\HTTPResponse;
+use SilverStripe\Forms\HTMLEditor\HTMLEditorAttributeRule;
 use SilverStripe\Forms\HTMLEditor\HTMLEditorConfig;
+use SilverStripe\Forms\HTMLEditor\HTMLEditorElementRule;
+use SilverStripe\Forms\HTMLEditor\HTMLEditorRuleSet;
 use SilverStripe\Forms\HTMLEditor\HTMLEditorSanitiser;
+use SilverStripe\Forms\HTMLEditor\TextAreaConfig;
+use SilverStripe\Versioned\Versioned;
+use SilverStripe\Model\List\SS_List;
+use SilverStripe\ORM\DataObject;
+use SilverStripe\ORM\DataObjectInterface;
 use SilverStripe\View\Parsers\HTMLValue;
 use Tidy;
 
@@ -56,6 +63,70 @@ class ImportField extends UploadField
     private static $importer_class = ServiceConnector::class;
 
     /**
+     * File extensions which can be imported. Set an extension to false to disallow it.
+     * Extensions also need to be in SilverStripe\Assets\File.allowed_extensions to keep the original document.
+     *
+     * @config
+     */
+    private static array $allowed_extensions = [
+        'doc' => true,
+        'docx' => true,
+    ];
+
+    /**
+     * Ask the user to confirm an import before it starts, as it replaces the page's content and subpages.
+     *
+     * @config
+     */
+    private static bool $confirm_import = true;
+
+    /**
+     * Elements and attributes to keep when the HTML editor doesn't say which ones it allows, which is the case
+     * when there's no WYSIWYG editor module installed. Otherwise the editor's own rules are used.
+     * Set an element to false to disallow it.
+     *
+     * @config
+     */
+    private static array $fallback_valid_elements = [
+        'p' => [],
+        'br' => [],
+        'h1' => ['id'],
+        'h2' => ['id'],
+        'h3' => ['id'],
+        'h4' => ['id'],
+        'h5' => ['id'],
+        'h6' => ['id'],
+        'strong' => [],
+        'b' => [],
+        'em' => [],
+        'i' => [],
+        'u' => [],
+        's' => [],
+        'sub' => [],
+        'sup' => [],
+        'blockquote' => [],
+        'pre' => [],
+        'code' => [],
+        'hr' => [],
+        'ul' => [],
+        'ol' => ['start', 'type'],
+        'li' => [],
+        'dl' => [],
+        'dt' => [],
+        'dd' => [],
+        'a' => ['href', 'title', 'id', 'name'],
+        'img' => ['src', 'alt', 'title', 'width', 'height'],
+        'table' => [],
+        'caption' => [],
+        'thead' => [],
+        'tbody' => [],
+        'tfoot' => [],
+        'tr' => [],
+        'th' => ['colspan', 'rowspan', 'scope'],
+        'td' => ['colspan', 'rowspan'],
+    ];
+
+    /**
      * Child pages which existed before the import and haven't been reused by it, keyed by ID.
      */
     private array $unusedChildren = [];
@@ -64,6 +135,81 @@ class ImportField extends UploadField
      * IDs of the child pages which have been written by the current import.
      */
     private array $writtenChildIDs = [];
+
+    public function __construct($name, $title = null, ?SS_List $items = null)
+    {
+        parent::__construct($name, $title, $items);
+        // Documents are imported as they're uploaded. Choosing a file from the CMS wouldn't import anything.
+        $this->setAttachEnabled(false);
+        // Nothing in this field is saved with the page, so uploads shouldn't mark the page as having changes
+        $this->addExtraClass('no-change-track');
+        $this->setAllowedExtensions(array_keys(array_filter(static::config()->get('allowed_extensions'))));
+    }
+
+    /**
+     * This field only receives documents to import. It doesn't show the document which was kept for the page,
+     * as the field would then be full, and another document couldn't be imported.
+     */
+    public function setValue($value, $record = null)
+    {
+        return $this;
+    }
+
+    /**
+     * The import sets which document the page was imported from, so there's nothing to save with the page.
+     */
+    public function saveInto(DataObjectInterface $record)
+    {
+    }
+
+    public function getAttributes()
+    {
+        $attributes = parent::getAttributes();
+        $messages = $this->getConfirmationMessages();
+        if ($messages) {
+            $attributes['data-document-import-confirm'] = json_encode($messages);
+        }
+        return $attributes;
+    }
+
+    /**
+     * Get the parts of the message which asks the user to confirm an import. Which of them are shown depends
+     * on the import options, so they're put together in the browser.
+     *
+     * @return array Empty if imports don't need to be confirmed.
+     */
+    public function getConfirmationMessages(): array
+    {
+        if (!static::config()->get('confirm_import')) {
+            return [];
+        }
+
+        $messages = [
+            'title' => _t(__CLASS__ . '.CONFIRM_TITLE', 'Import this document?'),
+            'content' => _t(__CLASS__ . '.CONFIRM_CONTENT', 'It will replace the content of this page.'),
+            'publish' => _t(__CLASS__ . '.CONFIRM_PUBLISH', 'The changes will be published straight away.'),
+        ];
+
+        $page = $this->form ? $this->form->getRecord() : null;
+        $count = $page instanceof DataObject && $page->isInDB() && $page->hasMethod('AllChildren')
+            ? $page->AllChildren()->count()
+            : 0;
+        if ($count) {
+            $messages['subpages'] = _t(
+                __CLASS__ . '.CONFIRM_SUBPAGES',
+                'Its subpage will be archived.|Its {count} subpages will be archived.',
+                ['count' => $count]
+            );
+            $messages['subpagesSplit'] = _t(
+                __CLASS__ . '.CONFIRM_SUBPAGES_SPLIT',
+                'Its subpage will be archived, unless the document has a section with the same title.|'
+                    . 'Its {count} subpages will be archived, apart from those with the same title as a section '
+                    . 'of the document.',
+                ['count' => $count]
+            );
+        }
+        return $messages;
+    }
 
     /**
      * Process the document immediately upon upload.
@@ -83,8 +229,27 @@ class ImportField extends UploadField
         $tmpfile = $request->postVar('Upload');
 
         // Check if the file has been uploaded into the temporary storage.
-        if (!$tmpfile || !empty($tmpfile['error'])) {
+        if (!is_array($tmpfile) || empty($tmpfile['name']) || !is_string($tmpfile['name'])) {
             return $this->errorResponse(_t(
+                'SilverStripe\\AssetAdmin\\Forms\\UploadField.FIELDNOTSET',
+                'File information not found'
+            ));
+        }
+
+        // The details of the upload come from the request, so make sure it really is a file which has just been
+        // uploaded. Otherwise it could be the path of any other file on the server.
+        $upload = $this->getUpload();
+        $upload->clearErrors();
+        $tmpName = $tmpfile['tmp_name'] ?? '';
+        // There's no temporary file when PHP has rejected the upload, which the validator gives the reason for.
+        $isValid = is_string($tmpName)
+            && ($tmpName === '' || is_file($tmpName))
+            && $upload->validate($tmpfile)
+            && $tmpName !== '';
+        if (!$isValid) {
+            $errors = $upload->getErrors();
+            $upload->clearErrors();
+            return $this->errorResponse(implode(' ', $errors) ?: _t(
                 'SilverStripe\\AssetAdmin\\Forms\\UploadField.FIELDNOTSET',
                 'File information not found'
             ));
@@ -98,23 +263,37 @@ class ImportField extends UploadField
         $includeTOC = (bool)$request->postVar('IncludeTOC');
 
         // Process the document and write the page.
-        $preservedDocument = null;
-        if ($keepSource) {
-            $preservedDocument = $this->preserveSourceDocument($tmpfile, $chosenFolderID);
-            if (!$preservedDocument) {
-                $errors = $this->getUpload()->getErrors();
-                $this->getUpload()->clearErrors();
-                return $this->errorResponse(implode(' ', $errors));
-            }
-        }
-
         try {
             $importResult = $this->importFromPOST($tmpfile, $splitHeader, $publishPages, $chosenFolderID);
             if (is_array($importResult) && isset($importResult['error'])) {
                 return $this->errorResponse($importResult['error']);
             }
+
+            // The document is only kept once it has been imported, so that failed imports don't leave files behind.
+            $page = $this->form->getRecord();
+            $this->discardPreviousDocument($publishPages);
+            $preservedDocument = null;
+            $changed = false;
+            if ($keepSource) {
+                $preservedDocument = $this->preserveSourceDocument($tmpfile, $chosenFolderID);
+                if (!$preservedDocument) {
+                    $errors = $upload->getErrors();
+                    $upload->clearErrors();
+                    return $this->errorResponse(implode(' ', $errors));
+                }
+                $changed = true;
+            } elseif ($page->ImportedFromFileID) {
+                // The page no longer has the content of the document which was kept by an earlier import
+                $page->ImportedFromFileID = 0;
+                $page->write();
+                $changed = true;
+            }
+
             if ($includeTOC) {
                 $this->writeTOC($publishPages, $preservedDocument);
+            } elseif ($changed && $publishPages) {
+                // The page has changed since it was published by the import
+                $page->publishRecursive();
             }
         } catch (ValidationException $e) {
             return $this->errorResponse($e->getMessage());
@@ -123,9 +302,47 @@ class ImportField extends UploadField
         // Don't include an "error" key here, UploadField treats its presence as a failed upload.
         return $this->jsonResponse([[
             'name' => $tmpfile['name'],
-            'size' => $tmpfile['size'],
-            'type' => $tmpfile['type'],
+            'size' => $tmpfile['size'] ?? null,
+            'type' => $tmpfile['type'] ?? null,
         ]]);
+    }
+
+    /**
+     * Archive the document which was kept by the last import of this page, so that a copy isn't left in the CMS
+     * for every import. It's left alone if anything else uses it.
+     *
+     * @param bool $published Whether the import has published the page.
+     */
+    private function discardPreviousDocument(bool $published): void
+    {
+        $page = $this->form->getRecord();
+        $document = $page->ImportedFromFileID ? File::get()->byID($page->ImportedFromFileID) : null;
+        if (!$document || $document instanceof Folder || !$document->canDelete()) {
+            return;
+        }
+
+        // The published version of the page may still link to the document
+        if ($document->isPublished() && !$published) {
+            return;
+        }
+
+        // It's linked to from some content
+        if ($document->BackLinks()->exists()) {
+            return;
+        }
+
+        // Another page was imported from it
+        $class = DataObject::getSchema()->classForField($page::class, 'ImportedFromFileID');
+        foreach ([Versioned::DRAFT, Versioned::LIVE] as $stage) {
+            $others = Versioned::get_by_stage($class, $stage)
+                ->filter('ImportedFromFileID', $document->ID)
+                ->exclude('ID', $page->ID);
+            if ($others->exists()) {
+                return;
+            }
+        }
+
+        $document->doArchive();
     }
 
     /**
@@ -176,9 +393,12 @@ class ImportField extends UploadField
         $content = '<ul>';
 
         if ($page) {
-            if ($page->Children()->Count() > 0) {
-                foreach ($page->Children() as $child) {
-                    $content .= '<li><a href="' . Convert::raw2att($child->Link()) . '">' .
+            // This includes subpages which are hidden from menus
+            $children = $page->AllChildren();
+            if ($children->count() > 0) {
+                foreach ($children as $child) {
+                    // Link with a shortcode, so the link keeps working if the page is moved or renamed
+                    $content .= '<li><a href="[sitetree_link,id=' . $child->ID . ']">' .
                         Convert::raw2xml($child->Title) . '</a></li>';
                 }
                 $page->Content = $content . '</ul>';
@@ -205,13 +425,14 @@ class ImportField extends UploadField
                 $page->Content = $content . '</ul>' . $htmlValue->getContent();
             }
 
-            // Add in the link to the original document, if provided.
+            // Add in the link to the original document, if provided. The shortcode means the document is
+            // published along with the page - a link to the draft file wouldn't work for the public.
             if ($preservedDocument) {
-                $page->Content = '<a href="' .
-                    $preservedDocument->Link() .
-                    '" title="download original document">download original document (' .
-                    $preservedDocument->getSize() .
-                    ')</a>' .
+                $page->Content = '<p><a href="[file_link,id=' .
+                    $preservedDocument->ID .
+                    ']" title="download original document">download original document (' .
+                    Convert::raw2xml($preservedDocument->getSize()) .
+                    ')</a></p>' .
                     $page->Content;
             }
 
@@ -314,7 +535,7 @@ class ImportField extends UploadField
         $fileDescriptor = [
             'name' => $tmpFile['name'],
             'path' => $tmpFile['tmp_name'],
-            'mimeType' => $tmpFile['type']
+            'mimeType' => $tmpFile['type'] ?? ''
         ];
 
         $sourcePage = $this->form->getRecord();
@@ -351,7 +572,7 @@ class ImportField extends UploadField
         }
 
         // Sanitise
-        $santiser = Injector::inst()->create(HTMLEditorSanitiser::class, HTMLEditorConfig::get_active());
+        $santiser = Injector::inst()->create(HTMLEditorSanitiser::class, $this->getSanitiserConfig());
         $santiser->sanitise($htmlValue);
 
         // Load in the HTML
@@ -453,7 +674,8 @@ class ImportField extends UploadField
 
         $this->writtenChildIDs = [];
         $this->unusedChildren = [];
-        foreach ($sourcePage->Children() as $child) {
+        // All of the subpages are replaced, including those which are hidden from menus
+        foreach ($sourcePage->AllChildren() as $child) {
             $this->unusedChildren[$child->ID] = $child;
         }
 
@@ -495,6 +717,32 @@ class ImportField extends UploadField
         }
 
         $sourcePage->write();
+    }
+
+    /**
+     * Get the HTML editor config which decides which elements and attributes are kept.
+     */
+    private function getSanitiserConfig(): HTMLEditorConfig
+    {
+        $config = HTMLEditorConfig::get_active();
+        if ($config->getElementRuleSet()->getElementRules()) {
+            return $config;
+        }
+
+        // The editor doesn't say what it allows (e.g. a plain textarea is being used, as there's no WYSIWYG module).
+        // Sanitising with that would remove every element, leaving the text without any headings or images.
+        $ruleSet = new HTMLEditorRuleSet();
+        foreach (static::config()->get('fallback_valid_elements') as $element => $attributes) {
+            if ($attributes === false || $attributes === null) {
+                continue;
+            }
+            $rule = new HTMLEditorElementRule($element);
+            foreach ((array)$attributes as $attribute) {
+                $rule->addAttributeRule(new HTMLEditorAttributeRule($attribute));
+            }
+            $ruleSet->addElementRule($rule);
+        }
+        return (new TextAreaConfig())->setElementRuleSet($ruleSet);
     }
 
     /**
