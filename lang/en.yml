@@ -3,6 +3,7 @@ en:
     FIELDNOTSET: 'File information not found'
   SilverStripe\DocumentConverter\PageExtension:
     ImportTab: Import
+    ImportedFrom: 'This page was last imported from {document}.'
     has_one_ImportedFromFile: 'Imported from file'
   SilverStripe\DocumentConverter\ServiceConnector:
     PROCESSFAILED: 'Could not process document, please double-check you uploaded a .doc or .docx format.'

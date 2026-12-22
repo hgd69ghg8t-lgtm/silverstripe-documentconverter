@@ -5,8 +5,11 @@ namespace SilverStripe\DocumentConverter\Tests;
 use Page;
 use PHPUnit\Framework\Attributes\DataProvider;
 use SilverStripe\Assets\Dev\TestAssetStore;
+use SilverStripe\Assets\File;
 use SilverStripe\Assets\Filesystem;
+use SilverStripe\Assets\Folder;
 use SilverStripe\Assets\Image;
+use SilverStripe\Assets\Upload_Validator;
 use SilverStripe\Control\Controller;
 use SilverStripe\Control\HTTPRequest;
 use SilverStripe\Control\HTTPResponse;
@@ -17,6 +20,8 @@ use SilverStripe\DocumentConverter\Tests\Stubs\MockDocvertService;
 use SilverStripe\DocumentConverter\Tests\Stubs\TestPage;
 use SilverStripe\Forms\FieldList;
 use SilverStripe\Forms\Form;
+use SilverStripe\Forms\HTMLEditor\HTMLEditorConfig;
+use SilverStripe\Forms\HTMLEditor\TextAreaConfig;
 use SilverStripe\Versioned\Versioned;
 
 class ImportFieldTest extends SapphireTest
@@ -25,7 +30,11 @@ class ImportFieldTest extends SapphireTest
         TestPage::class,
     ];
 
+    protected $usesDatabase = true;
+
     private string $dir;
+
+    private string $editorConfig;
 
     protected function setUp(): void
     {
@@ -36,7 +45,11 @@ class ImportFieldTest extends SapphireTest
         $this->dir = TEMP_PATH . '/' . uniqid('ImportFieldTest');
         Filesystem::makeFolder($this->dir . '/output');
         MockDocvertService::$dir = $this->dir . '/output';
+        MockDocvertService::$imported = [];
         ImportField::config()->set('importer_class', MockDocvertService::class);
+        // The documents in these tests aren't real uploads
+        Upload_Validator::config()->set('use_is_uploaded_file', false);
+        $this->editorConfig = HTMLEditorConfig::get_active_identifier();
         MockDocvertService::$result = '<p>Intro</p><h1>One</h1><p style="color: red">First</p>'
             . "<h1>What's new</h1><p>Second</p>";
     }
@@ -45,6 +58,7 @@ class ImportFieldTest extends SapphireTest
     {
         Filesystem::removeFolder($this->dir);
         MockDocvertService::$dir = null;
+        HTMLEditorConfig::set_active_identifier($this->editorConfig);
         TestAssetStore::reset();
         parent::tearDown();
     }
@@ -265,6 +279,158 @@ class ImportFieldTest extends SapphireTest
         $this->assertStringContainsString('https://example.com/a.png', $content);
     }
 
+    public function testFieldOnlyAllowsDocumentsToBeUploaded()
+    {
+        $field = ImportField::create('ImportedFromFile');
+
+        // Choosing an existing file wouldn't import it
+        $this->assertFalse($field->getAttachEnabled());
+        $this->assertSame(['doc', 'docx'], $field->getAllowedExtensions());
+    }
+
+    public function testOtherFileTypesAreRejected()
+    {
+        $page = $this->createPage();
+        $response = $this->import($page, [], ['name' => 'test.pdf', 'type' => 'application/pdf']);
+
+        $this->assertSame(400, $response->getStatusCode());
+        $this->assertStringContainsString('not allowed', json_decode($response->getBody(), true)['message']['value']);
+        $this->assertSame([], MockDocvertService::$imported);
+        $this->assertStringContainsString('pre-import', $this->reload($page)->Content);
+    }
+
+    public function testFilesWhichWereNotUploadedAreRejected()
+    {
+        // A request can claim that any file on the server is the uploaded document
+        Upload_Validator::config()->set('use_is_uploaded_file', true);
+        $path = $this->dir . '/secret.docx';
+        copy(__DIR__ . '/fixtures/document.docx', $path);
+        $page = $this->createPage();
+
+        foreach ([[], ['KeepSource' => 1]] as $options) {
+            $response = $this->import($page, $options, ['tmp_name' => $path]);
+
+            $this->assertSame(400, $response->getStatusCode());
+            $this->assertSame('error', json_decode($response->getBody(), true)['message']['type']);
+        }
+        $this->assertSame([], MockDocvertService::$imported);
+        $this->assertSame(0, File::get()->count());
+        $this->assertStringContainsString('pre-import', $this->reload($page)->Content);
+    }
+
+    public function testMissingUploadIsReported()
+    {
+        $page = $this->createPage();
+        foreach ([['name' => ''], ['tmp_name' => ''], ['tmp_name' => $this->dir . '/missing']] as $upload) {
+            $response = $this->import($page, [], $upload);
+            $this->assertSame(400, $response->getStatusCode());
+            $this->assertNotSame('', json_decode($response->getBody(), true)['message']['value']);
+        }
+        $this->assertSame([], MockDocvertService::$imported);
+    }
+
+    public function testKeptDocumentIsPublishedWithTableOfContents()
+    {
+        $folder = Folder::find_or_make('Documents');
+        $page = $this->createPage();
+        $response = $this->import($page, [
+            'SplitHeader' => 1,
+            'IncludeTOC' => 1,
+            'KeepSource' => 1,
+            'PublishPages' => 1,
+            'ChosenFolderID' => $folder->ID,
+        ]);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $page = $this->reload($page);
+        $document = $page->ImportedFromFile();
+        $this->assertSame('Documents/test.docx', $document->getFilename());
+        // Links use shortcodes, as the URL of a draft file or page changes or stops working once it's published
+        $this->assertStringContainsString('<a href="[file_link,id=' . $document->ID . ']"', $page->Content);
+        foreach ($page->Children() as $child) {
+            $this->assertStringContainsString('<a href="[sitetree_link,id=' . $child->ID . ']">', $page->Content);
+        }
+        $this->assertCount(2, $page->Children());
+        $this->assertTrue($document->isPublished());
+        $this->assertTrue($page->isPublished());
+        $this->assertFalse($page->isModifiedOnDraft());
+    }
+
+    public function testKeptDocumentStaysInDraftWithoutTableOfContents()
+    {
+        $page = $this->createPage();
+        $this->import($page, ['KeepSource' => 1, 'PublishPages' => 1]);
+
+        $page = $this->reload($page);
+        $this->assertTrue($page->ImportedFromFile()->exists());
+        // Nothing links to the document, so there's no reason to make it public
+        $this->assertFalse($page->ImportedFromFile()->isPublished());
+        $this->assertTrue($page->isPublished());
+        $this->assertFalse($page->isModifiedOnDraft());
+    }
+
+    public function testAnotherDocumentCanBeImportedAfterKeepingOne()
+    {
+        $page = $this->createPage();
+        $this->import($page, ['KeepSource' => 1]);
+        $page = $this->reload($page);
+        $documentID = $page->ImportedFromFileID;
+        $this->assertGreaterThan(0, $documentID);
+
+        // The field only takes a single file, so it has to be empty for another document to be uploaded
+        $field = ImportField::create('ImportedFromFile');
+        $form = Form::create(Controller::create(), 'Form', FieldList::create($field), FieldList::create());
+        $form->loadDataFrom($page);
+        $this->assertCount(0, $field->getItems());
+        $this->assertSame([], $field->getSchemaState()['data']['files']);
+
+        // Saving the page doesn't change which document it was imported from
+        $form->saveInto($page);
+        $this->assertSame($documentID, $page->ImportedFromFileID);
+
+        // The page no longer matches the kept document once a different one has been imported
+        $response = $this->import($page, ['PublishPages' => 1]);
+        $this->assertSame(200, $response->getStatusCode());
+        $page = $this->reload($page);
+        $this->assertSame(0, (int)$page->ImportedFromFileID);
+        $this->assertFalse($page->isModifiedOnDraft());
+    }
+
+    public function testDocumentIsNotKeptWhenImportFails()
+    {
+        MockDocvertService::$result = ['error' => 'It broke'];
+        $page = $this->createPage();
+        $response = $this->import($page, ['KeepSource' => 1]);
+
+        $this->assertSame(400, $response->getStatusCode());
+        $this->assertSame(0, File::get()->count());
+        $this->assertSame(0, (int)$this->reload($page)->ImportedFromFileID);
+    }
+
+    public function testImportWithoutEditorRules()
+    {
+        // This is the default when there's no WYSIWYG editor module. It doesn't allow any elements.
+        HTMLEditorConfig::set_config('documentconverter-test', new TextAreaConfig());
+        HTMLEditorConfig::set_active_identifier('documentconverter-test');
+        $name = uniqid('documentconverter') . '.png';
+        $this->createImageFile($this->dir . '/output/' . $name);
+        MockDocvertService::$result = '<p>Intro <strong>bold</strong><script>alert(1)</script></p>'
+            . '<h1>One</h1><p onclick="alert(1)">First <img src="' . $name . '" /></p>'
+            . '<table><tr><td colspan="2">Cell</td></tr></table>';
+        $page = $this->createPage();
+        $response = $this->import($page, ['SplitHeader' => 1]);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $page = $this->reload($page);
+        $this->assertMatchesRegularExpression('#^<p>Intro <strong>bold</strong>\s*</p>$#', trim($page->Content));
+        $this->assertStringNotContainsString('alert', $page->Content);
+        $this->assertSame(['One'], $page->Children()->column('Title'));
+        $content = $page->Children()->first()->Content;
+        $this->assertStringContainsString('<p>First [image src=', $content);
+        $this->assertStringContainsString('<td colspan="2">Cell</td>', $content);
+        $this->assertStringNotContainsString('onclick', $content);
+    }
+
     private function createImageFile(string $path): void
     {
         $image = imagecreatetruecolor(2, 2);
@@ -290,18 +456,22 @@ class ImportFieldTest extends SapphireTest
         return Page::get()->byID($page->ID);
     }
 
-    private function import(Page $page, array $options = []): HTTPResponse
+    private function import(Page $page, array $options = [], array $upload = []): HTTPResponse
     {
+        // Stands in for the temporary file which PHP stores an upload in
+        $tmpName = $this->dir . '/upload';
+        copy(__DIR__ . '/fixtures/document.docx', $tmpName);
+
         $field = ImportField::create('ImportedFromFile');
         $form = Form::create(Controller::create(), 'Form', FieldList::create($field), FieldList::create());
         $form->loadDataFrom($page);
         $form->disableSecurityToken();
-        $request = new HTTPRequest('POST', '/', [], $options + ['Upload' => [
+        $request = new HTTPRequest('POST', '/', [], $options + ['Upload' => $upload + [
             'name' => 'test.docx',
-            'size' => 4,
+            'size' => filesize($tmpName),
             'type' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
             'error' => UPLOAD_ERR_OK,
-            'tmp_name' => '/not/used',
+            'tmp_name' => $tmpName,
         ]]);
         $request->setSession(new Session([]));
         return $field->upload($request);

@@ -11,8 +11,14 @@ class MockDocvertService extends ServiceConnector implements TestOnly
 
     public static ?string $dir = null;
 
+    /**
+     * Paths of the files which have been passed to the service.
+     */
+    public static array $imported = [];
+
     public function import()
     {
+        self::$imported[] = $this->fileDescriptor['path'];
         $this->outputDir = self::$dir;
         return self::$result;
     }

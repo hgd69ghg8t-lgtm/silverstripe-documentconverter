@@ -3,10 +3,12 @@
 namespace SilverStripe\DocumentConverter;
 
 use CURLFile;
+use Psr\Log\LoggerInterface;
 use SilverStripe\Assets\Filesystem;
 use SilverStripe\Core\Config\Configurable;
 use SilverStripe\Core\Environment;
 use SilverStripe\Core\Injector\Injectable;
+use SilverStripe\Core\Injector\Injector;
 use ZipArchive;
 
 /**
@@ -153,39 +155,29 @@ class ServiceConnector
 
     public function import()
     {
-        $ch = curl_init();
+        $unreachable = ['error' => _t(
+            __CLASS__ . '.SERVERUNREACHABLE',
+            'Could not contact document conversion server. Please try again later ' .
+                'or contact your system administrator.',
+            'Document Converter process Word documents into HTML.'
+        )];
+        $failed = ['error' =>  _t(
+            __CLASS__ . '.PROCESSFAILED',
+            'Could not process document, please double-check you uploaded a .doc or .docx format.',
+            'Document Converter processes Word documents into HTML.'
+        )];
 
-        $file = new CURLFile(
-            $this->fileDescriptor['path'],
-            $this->fileDescriptor['mimeType'],
-            $this->fileDescriptor['name']
-        );
-
-        curl_setopt_array($ch, [
-            CURLOPT_URL => $this->getUrl(),
-            CURLOPT_USERPWD => sprintf('%s:%s', $this->getUsername(), $this->getPassword()),
-            CURLOPT_POST => 1,
-            CURLOPT_POSTFIELDS => ['file' => $file],
-            CURLOPT_CONNECTTIMEOUT => 25,
-            CURLOPT_TIMEOUT => 100,
-        ]);
+        if (!$this->getUrl()) {
+            $this->log('No URL has been set for the document conversion service. Set DOCVERT_URL or the "url" config.');
+            return $unreachable;
+        }
 
         $outzip = tempnam(TEMP_PATH, 'convert');
-        $out = fopen($outzip, 'w');
-        curl_setopt($ch, CURLOPT_FILE, $out);
-        $returnValue = curl_exec($ch);
-        $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-        fclose($out);
-
-        if (!$returnValue || ($status != 200)) {
+        $status = $this->sendRequest($outzip);
+        if ($status !== 200) {
             unlink($outzip);
-            return ['error' => _t(
-                __CLASS__ . '.SERVERUNREACHABLE',
-                'Could not contact document conversion server. Please try again later ' .
-                    'or contact your system administrator.',
-                'Document Converter process Word documents into HTML.'
-            )];
+            // These mean the service couldn't be used at all. Anything else means it didn't accept the document.
+            return in_array($status, [0, 401, 403, 404, 407, 502, 503, 504]) ? $unreachable : $failed;
         }
 
         // Extract the converted document. This isn't done inside the assets directory, as that's publicly
@@ -194,21 +186,69 @@ class ServiceConnector
         $this->outputDir = TEMP_PATH . DIRECTORY_SEPARATOR . uniqid('documentconverter', true);
         Filesystem::makeFolder($this->outputDir);
         $zip = new ZipArchive();
-        if ($zip->open($outzip) === true) {
+        // An empty response can't be opened as a zip
+        if (filesize($outzip) && $zip->open($outzip, ZipArchive::RDONLY) === true) {
             $zip->extractTo($this->outputDir);
             $zip->close();
         }
         unlink($outzip);
 
         $index = $this->outputDir . '/index.html';
-        if (!file_exists($index)) {
-            return ['error' =>  _t(
-                __CLASS__ . '.PROCESSFAILED',
-                'Could not process document, please double-check you uploaded a .doc or .docx format.',
-                'Document Converter processes Word documents into HTML.'
-            )];
+        if (!is_file($index)) {
+            $this->log('The document conversion service didn\'t return a zip containing index.html.');
+            return $failed;
         }
 
         return file_get_contents($index);
+    }
+
+    /**
+     * Send the document to the conversion service, and save the response.
+     *
+     * @param string $outputPath Where to save the body of the response, which should be a zip.
+     * @return int The HTTP status code of the response, or 0 if there wasn't a response.
+     */
+    protected function sendRequest(string $outputPath): int
+    {
+        $ch = curl_init();
+
+        $file = new CURLFile(
+            $this->fileDescriptor['path'],
+            $this->fileDescriptor['mimeType'],
+            $this->fileDescriptor['name']
+        );
+
+        $out = fopen($outputPath, 'w');
+        curl_setopt_array($ch, [
+            CURLOPT_URL => $this->getUrl(),
+            CURLOPT_USERPWD => sprintf('%s:%s', $this->getUsername(), $this->getPassword()),
+            CURLOPT_POST => 1,
+            CURLOPT_POSTFIELDS => ['file' => $file],
+            CURLOPT_CONNECTTIMEOUT => 25,
+            CURLOPT_TIMEOUT => 100,
+            CURLOPT_FILE => $out,
+        ]);
+
+        $success = curl_exec($ch);
+        $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $error = curl_error($ch);
+        fclose($out);
+
+        if (!$success) {
+            $this->log('Could not contact the document conversion service: ' . $error);
+            return 0;
+        }
+        if ($status !== 200) {
+            $this->log('The document conversion service responded with HTTP status ' . $status . '.');
+        }
+        return $status;
+    }
+
+    /**
+     * Record the cause of a failure for developers. CMS users are only shown a general message.
+     */
+    protected function log(string $message): void
+    {
+        Injector::inst()->get(LoggerInterface::class)->warning($message);
     }
 }

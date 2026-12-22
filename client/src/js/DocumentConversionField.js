@@ -24,11 +24,18 @@ const updateFormData = (formData) => {
  * Show the imported content once the document has been converted.
  */
 const reloadPage = () => {
-  // Update the tree - LeftAndMain.Tree/updateNodesFromServer doesn't handle children being added or removed
   const pageID = jQuery('#Form_EditForm_ID').val();
   const tree = jQuery('.cms-tree');
   if (tree.length) {
-    tree.jstree('refresh', jQuery(`#record-${pageID}`));
+    // LeftAndMain.Tree/updateNodesFromServer doesn't handle children being added or removed
+    const refreshChildren = () => tree.jstree('refresh', jQuery(`#record-${pageID}`));
+    // Update the page itself first, e.g. it's no longer "Modified" if the import published it
+    const updating = tree.entwine('ss.tree').updateNodesFromServer([pageID]);
+    if (updating) {
+      updating.then(refreshChildren);
+    } else {
+      refreshChildren();
+    }
   }
 
   // Then reload the page, suppressing change warnings. Ideally this should wait till tree refresh done.
