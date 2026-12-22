@@ -37,6 +37,11 @@ class ImportedContentTest extends SapphireTest
 
     protected $usesDatabase = true;
 
+    private const NOTES = '<h2>Footnotes</h2><ol>'
+        . '<li id="doc-footnote-1"><p>Note one. <a href="#doc-footnote-ref-1">Back to text</a></p></li>'
+        . '<li id="doc-footnote-2"><p>Note two. <a href="#doc-footnote-ref-2">Back to text</a></p></li>'
+        . '<li id="doc-endnote-3"><p>Note three. <a href="#doc-endnote-ref-3">Back to text</a></p></li></ol>';
+
     private string $dir;
 
     private string $editorConfig;
@@ -118,6 +123,32 @@ class ImportedContentTest extends SapphireTest
         $this->assertCount(5, $xpath->query('//p'), 'Empty paragraphs are still removed');
     }
 
+    /**
+     * The converter in the README is Pandoc, which makes a span of each bookmark.
+     */
+    #[DataProvider('provideEditor')]
+    public function testBookmarksOfPandocAreKept(string $editor)
+    {
+        $this->useEditor($editor);
+        $content = $this->import(
+            '<p><a href="#visitors">A</a> <a href="#fee">B</a> <a href="#alone">C</a> <a href="#within">D</a></p>'
+            . '<p><span id="visitors" class="anchor"></span>Visitors: 200</p>'
+            . '<p>The <span id="fee">fee</span> is $15</p>'
+            // The only thing in its paragraph, which is removed for being empty
+            . '<p><span id="alone" class="anchor"></span></p><h2>Costs</h2>'
+            . '<p><a href="https://example.com/"><span id="within" class="anchor"></span>Website</a></p>'
+        )->Content;
+
+        foreach ([$content, $this->saveInEditor($content)] as $html) {
+            $this->assertLinksWork($html);
+            $xpath = $this->parse($html);
+            $this->assertCount(1, $xpath->query('//p[starts-with(., "Visitors")]//*[@id="visitors"]'), $html);
+            $this->assertCount(1, $xpath->query('//h2//*[@id="alone"]'), $html);
+            $this->assertCount(1, $xpath->query('//a[@href="https://example.com/"][. = "Website"]'), $html);
+            $this->assertMatchesRegularExpression('/The\s+fee\s+is/', strip_tags($html));
+        }
+    }
+
     #[DataProvider('provideEditor')]
     public function testIdsAreKeptOnWhateverLinksCanLeadTo(string $editor)
     {
@@ -149,6 +180,102 @@ class ImportedContentTest extends SapphireTest
         $this->assertStringContainsString('<a href="#doc-_Toc456">Three</a>', $content);
         $this->assertStringContainsString('<a href="#h2.2">Four</a>', $content);
         $this->assertLinksWork($content);
+    }
+
+    #[DataProvider('provideEditor')]
+    public function testNumberingOfListsIsKept(string $editor)
+    {
+        $this->useEditor($editor);
+        $rules = HTMLEditorConfig::get_active()->getElementRuleSet();
+        $page = $this->import(
+            '<ol start="4"><li>Four</li><li>Five</li></ol><ol type="a"><li>A</li></ol>'
+            . '<ol start="3" type="I" onclick="alert(1)"><li>Three</li></ol>'
+            . '<ol start="x" type="square"><li>One</li></ol><ol><li>Plain</li></ol>'
+        );
+        $check = function (string $content, bool $attributes) use ($editor) {
+            $lists = $this->parse($content)->query('//ol');
+            $this->assertCount(5, $lists, $content);
+            if ($attributes) {
+                $this->assertSame('4', $lists->item(0)->getAttribute('start'));
+                $this->assertSame('a', $lists->item(1)->getAttribute('type'));
+                $this->assertSame('3', $lists->item(2)->getAttribute('start'));
+                $this->assertSame('I', $lists->item(2)->getAttribute('type'));
+            }
+            if ($editor === 'cms') {
+                // The editor removes the attributes again, but not styles which do the same
+                $style = fn (int $list, bool $item = false) => ($item
+                    ? $lists->item($list)->getElementsByTagName('li')->item(0)
+                    : $lists->item($list))->getAttribute('style');
+                $this->assertSame('counter-set: list-item 4;', $style(0, true));
+                $this->assertSame('list-style-type: lower-alpha;', $style(1));
+                $this->assertSame('list-style-type: upper-roman;', $style(2));
+                $this->assertSame('counter-set: list-item 3;', $style(2, true));
+            } else {
+                $this->assertStringNotContainsString('style=', $content);
+            }
+            $this->assertStringNotContainsString('onclick', $content);
+            foreach ([3, 4] as $plain) {
+                $this->assertCount(0, $lists->item($plain)->attributes);
+            }
+        };
+        $check($page->Content, true);
+        if ($editor === 'cms') {
+            $check($this->saveInEditor($page->Content), false);
+        }
+        // The rules for everything else are as they were
+        $this->assertEquals($rules, HTMLEditorConfig::get_active()->getElementRuleSet());
+    }
+
+    #[DataProvider('provideEditor')]
+    public function testStrikethroughAndCaptionsAreKept(string $editor)
+    {
+        $this->useEditor($editor);
+        $rules = HTMLEditorConfig::get_active()->getElementRuleSet();
+        $this->createImageFile('chart.png');
+        $page = $this->import(
+            '<p>Was <s>ten <em>and</em></s>, <strike>twenty</strike> or <del>thirty</del>.</p>'
+            . '<figure id="doc-figure"><img src="chart.png" alt="A chart" />'
+            . '<figcaption id="doc-caption">Figure 1: <em>Applications</em></figcaption></figure>'
+            . '<figure><figcaption><p>Above</p></figcaption><img src="chart.png" alt="B" /></figure>'
+        );
+        $line = $editor === 'cms' ? '<span style="text-decoration: line-through;">%s</span>' : '<s>%s</s>';
+        $contents = [$page->Content];
+        if ($editor === 'cms') {
+            $contents[] = $this->saveInEditor($page->Content);
+        }
+        foreach ($contents as $content) {
+            foreach (['ten <em>and</em>', 'twenty', 'thirty'] as $text) {
+                $this->assertStringContainsString(sprintf($line, $text), $content);
+            }
+            $this->assertStringNotContainsString('<fig', $content);
+            $this->assertMatchesRegularExpression(
+                '#<p id="doc-figure">\s*\[image [^\]]*alt="A chart"[^\]]*\]\s*</p>\s*'
+                    . '<p id="doc-caption">Figure 1:\s+<em>Applications</em></p>\s*'
+                    . '<p>Above</p>\s*<p>\s*\[image [^\]]*\]\s*</p>#',
+                $content
+            );
+        }
+        $this->assertEquals($rules, HTMLEditorConfig::get_active()->getElementRuleSet());
+    }
+
+    public function testElementsTheEditorAllowsAreLeftAlone()
+    {
+        $config = new TextAreaConfig();
+        $config->setElementRulesFromArray(array_fill_keys(
+            ['p', 'ol', 'li', 's', 'figure', 'figcaption', 'img'],
+            ['attributes' => array_fill_keys(['start', 'type', 'style', 'src', 'alt'], true)]
+        ));
+        HTMLEditorConfig::set_config('content-test', $config);
+        HTMLEditorConfig::set_active_identifier('content-test');
+        $this->createImageFile('chart.png');
+        $content = $this->import(
+            '<p><s>Old</s></p><ol start="4" type="a"><li>Four</li></ol>'
+            . '<figure><img src="chart.png" alt="A" /><figcaption>Caption</figcaption></figure>'
+        )->Content;
+
+        $this->assertStringContainsString('<s>Old</s>', $content);
+        $this->assertMatchesRegularExpression('#<ol start="4" type="a">\s*<li>Four</li>#', $content);
+        $this->assertMatchesRegularExpression('#<figure>\s*\[image .*\]\s*<figcaption>Caption</figcaption>#', $content);
     }
 
     public static function provideShortcodeText(): array
@@ -209,6 +336,164 @@ class ImportedContentTest extends SapphireTest
                 }
             }
         }
+    }
+
+    public static function provideSplit(): array
+    {
+        $cases = [];
+        foreach ([1, 2] as $level) {
+            foreach (static::provideEditor() as $name => $editor) {
+                $cases["heading $level, $name"] = [$level, ...$editor];
+            }
+        }
+        return $cases;
+    }
+
+    #[DataProvider('provideSplit')]
+    public function testNotesMoveToThePageWhichRefersToThem(int $level, string $editor)
+    {
+        $this->useEditor($editor);
+        $ref = fn (string $id, int $number) => '<sup><a href="#doc-' . $id . '-' . $number . '" id="doc-' . $id
+            . '-ref-' . $number . '">[' . $number . ']</a></sup>';
+        $page = $this->import(
+            "<p>Intro{$ref('footnote', 1)}</p>"
+            . "<h$level id=\"doc-one\">One{$ref('footnote', 2)}</h$level><p>First</p>"
+            . "<h$level>Two</h$level><p>Second</p>"
+            . "<h$level>Three</h$level><p>Third{$ref('endnote', 3)}</p>" . static::NOTES,
+            ['SplitHeader' => $level],
+            $result
+        );
+
+        $children = $page->AllChildren()->sort('Sort')->toArray();
+        $this->assertSame(['One', 'Two', 'Three'], array_column(array_map(fn ($c) => $c->toMap(), $children), 'Title'));
+        $expected = ['Note one' => $page, 'Note two' => $children[0], 'Note three' => $children[2]];
+        foreach ([$page, ...$children] as $imported) {
+            foreach ($expected as $note => $home) {
+                $this->assertSame($home === $imported, str_contains($imported->Content, $note), $imported->Content);
+            }
+            $this->assertLinksWork($imported->Content);
+        }
+        // They keep their numbers, under a heading which says what they are
+        $this->assertStringContainsString('<h2>Footnotes</h2>', $page->Content);
+        $heading = $level + 1;
+        $this->assertStringContainsString("<h$heading>Footnotes</h$heading>", $children[0]->Content);
+        $this->assertStringContainsString("<h$heading>Endnotes</h$heading>", $children[2]->Content);
+        $this->assertStringContainsString('<ol start="2"', $children[0]->Content);
+        $this->assertStringContainsString('<ol start="3"', $children[2]->Content);
+        $this->assertStringNotContainsString('<ol', $children[1]->Content);
+        $this->assertSame([0, 0, []], [$result['removedLinks'], $result['unplacedNotes'], $result['notices']]);
+    }
+
+    public function testNotesOfAPageDoNotNeedToFollowEachOther()
+    {
+        $page = $this->import(
+            '<h1>One</h1><p><a href="#doc-footnote-1" id="doc-footnote-ref-1">[1]</a> '
+            . '<a href="#doc-endnote-3" id="doc-endnote-ref-3">[3]</a></p>'
+            . '<h1>Two</h1><p><a href="#doc-footnote-2" id="doc-footnote-ref-2">[2]</a></p>' . static::NOTES,
+            ['SplitHeader' => 1]
+        );
+        $children = $page->AllChildren()->sort('Sort')->toArray();
+        $lists = $this->parse($children[0]->Content)->query('//ol');
+        $this->assertCount(2, $lists);
+        $this->assertSame('3', $lists->item(1)->getAttribute('start'));
+        $this->assertStringContainsString('<h2>Footnotes and endnotes</h2>', $children[0]->Content);
+        $this->assertStringContainsString('Note two', $children[1]->Content);
+        array_map(fn ($child) => $this->assertLinksWork($child->Content), $children);
+    }
+
+    public function testLinksToOtherPagesAreRemovedAndReported()
+    {
+        $page = $this->import(
+            '<h1 id="doc-one">One</h1><p><a href="#doc-footnote-1" id="doc-footnote-ref-1">[1]</a> '
+            . '<a href="#doc-two">See two</a> <a href="#doc-one">Top</a></p><h1 id="doc-two">Two</h1>'
+            . '<p>Second <a href="#doc-footnote-1">[1]</a> <a href="#doc-missing">Missing</a></p>' . static::NOTES,
+            ['SplitHeader' => 1],
+            $result
+        );
+        [$one, $two] = $page->AllChildren()->sort('Sort')->toArray();
+        $this->assertStringContainsString('Note one', $one->Content);
+        $this->assertStringContainsString('See two', $one->Content);
+        $this->assertStringNotContainsString('#doc-two', $one->Content);
+        $this->assertStringContainsString('<a href="#doc-one">Top</a>', $one->Content);
+        $this->assertLinksWork($one->Content);
+        // Nothing refers to these two, so they're with the last section
+        $this->assertStringContainsString('Note two', $two->Content);
+        $this->assertStringContainsString('Note three', $two->Content);
+        $this->assertStringContainsString('Second [1]', $two->Content);
+        $this->assertStringNotContainsString('#doc-footnote', $two->Content);
+        // This one didn't lead anywhere in the document either
+        $this->assertStringContainsString('#doc-missing', $two->Content);
+
+        $this->assertSame(4, $result['removedLinks']);
+        $this->assertSame(2, $result['unplacedNotes']);
+        $this->assertCount(2, $result['notices']);
+        $this->assertStringContainsString('4', $result['notices'][0]);
+    }
+
+    /**
+     * The converter in the README is Pandoc. Its notes have other ids, and are in an element of their own.
+     */
+    #[DataProvider('provideWrapper')]
+    public function testNotesOfPandocMoveToo(string $editor, array $extraElements, string $wrapper)
+    {
+        $this->useEditor($editor);
+        if ($extraElements) {
+            $elements = array_fill_keys(['p', 'h1', 'h2', 'ol', 'li', 'sup', 'hr', 'a', ...$extraElements], [
+                'attributes' => array_fill_keys(['id', 'href', 'start', 'role'], true),
+            ]);
+            HTMLEditorConfig::set_config('content-test', (new TextAreaConfig())->setElementRulesFromArray($elements));
+            HTMLEditorConfig::set_active_identifier('content-test');
+        }
+        $ref = fn (int $number) => '<a href="#fn' . $number . '" class="footnote-ref" id="fnref' . $number
+            . '" role="doc-noteref"><sup>' . $number . '</sup></a>';
+        $note = fn (int $number, string $text) => '<li id="fn' . $number . '"><p>' . $text . '<a href="#fnref' . $number
+            . '" class="footnote-back" role="doc-backlink">↩︎</a></p></li>';
+        $page = $this->import(
+            "<p>Intro{$ref(1)}</p><h1 id=\"one\">One{$ref(2)}</h1><p>First</p><h1 id=\"two\">Two</h1><p>Second</p>"
+            . "<$wrapper id=\"footnotes\" class=\"footnotes\" role=\"doc-endnotes\"><hr /><ol>"
+            . $note(1, 'Note one.') . $note(2, 'Note two.') . $note(3, 'Note three.') . "</ol></$wrapper>",
+            ['SplitHeader' => 1],
+            $result
+        );
+
+        [$one, $two] = $page->AllChildren()->sort('Sort')->toArray();
+        // The number of a note isn't part of the title
+        $this->assertSame('One', $one->Title);
+        $expected = ['Note one' => $page, 'Note two' => $one, 'Note three' => $two];
+        foreach ([$page, $one, $two] as $imported) {
+            foreach ($expected as $text => $home) {
+                $this->assertSame($home === $imported, str_contains($imported->Content, $text), $imported->Content);
+            }
+            $this->assertLinksWork($imported->Content);
+            $this->assertStringContainsString('<h2>Footnotes</h2>', $imported->Content);
+            // What was around the list is gone, along with the line above it
+            $this->assertStringNotContainsString('<hr', $imported->Content);
+            $this->assertStringNotContainsString("<$wrapper", $imported->Content);
+        }
+        // Nothing refers to the third note, so there's no way back from it
+        $this->assertSame([1, 1], [$result['removedLinks'], $result['unplacedNotes']]);
+    }
+
+    public static function provideWrapper(): array
+    {
+        return [
+            'TinyMCE' => ['cms', [], 'aside'],
+            'no editor rules' => ['none', [], 'aside'],
+            'editor which allows aside' => ['none', ['aside'], 'aside'],
+            'editor which allows section' => ['none', ['section'], 'section'],
+        ];
+    }
+
+    public function testNotesStayWhereTheyAreWithoutSplitting()
+    {
+        $content = $this->import(
+            '<h1>One</h1><p><a href="#doc-footnote-1" id="doc-footnote-ref-1">[1]</a></p>' . static::NOTES,
+            [],
+            $result
+        )->Content;
+        $this->assertStringContainsString('<h2>Footnotes</h2>', $content);
+        $this->assertStringContainsString('Note three', $content);
+        $this->assertSame([], $result['notices']);
     }
 
     /**

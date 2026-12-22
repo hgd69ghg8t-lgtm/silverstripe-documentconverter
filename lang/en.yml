@@ -11,6 +11,8 @@ en:
       one: 'Its subpage will be archived, unless the document has a section with the same title.'
       other: 'Its {count} subpages will be archived, apart from those with the same title as a section of the document.'
     CONFIRM_TITLE: 'Import this document?'
+    LINKS_REMOVED: 'The document was imported. Links to a place which is now on another page were removed, and their text was kept: {count}.'
+    NOTES_UNPLACED: 'The document was imported. Footnotes or endnotes without a reference in the text were put on the last page: {count}.'
   SilverStripe\DocumentConverter\PageExtension:
     ImportTab: Import
     ImportedFrom: 'This page was last imported from {document}.'
