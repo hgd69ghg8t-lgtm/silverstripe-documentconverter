@@ -12,6 +12,8 @@ Imports Word documents into Silverstripe CMS pages, including headings, tables a
 - Only real uploads of `.doc` and `.docx` files are sent to the conversion service.
 - Table of contents links, and the link to the kept document, keep working once the pages are published.
 - Another document can be imported into a page after keeping the original of an earlier one.
+- You're asked to confirm an import before it starts, and told what it will replace.
+- Only the original of the latest import is kept, instead of a copy for every import.
 
 ## What you need
 
@@ -118,6 +120,13 @@ Only `.doc` and `.docx` files can be imported. If your conversion service suppor
 SilverStripe\DocumentConverter\ImportField:
   allowed_extensions:
     rtf: true
+```
+
+Authors are asked to confirm each import before it starts. To turn that off:
+
+```yml
+SilverStripe\DocumentConverter\ImportField:
+  confirm_import: false
 ```
 
 Imported content is limited to the elements and attributes your HTML editor allows. If there's no editor module installed, `fallback_valid_elements` on `SilverStripe\DocumentConverter\ImportField` is used instead.
