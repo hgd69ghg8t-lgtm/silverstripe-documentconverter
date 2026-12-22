@@ -15,6 +15,7 @@ use SilverStripe\Assets\Storage\AssetStore;
 use SilverStripe\Core\Config\Config;
 use SilverStripe\Core\Convert;
 use SilverStripe\Core\Injector\Injector;
+use SilverStripe\Core\Validation\ValidationException;
 use SilverStripe\Control\HTTPRequest;
 use SilverStripe\Control\HTTPResponse;
 use SilverStripe\Forms\HTMLEditor\HTMLEditorConfig;
@@ -60,6 +61,11 @@ class ImportField extends UploadField
     private array $unusedChildren = [];
 
     /**
+     * IDs of the child pages which have been written by the current import.
+     */
+    private array $writtenChildIDs = [];
+
+    /**
      * Process the document immediately upon upload.
      */
     public function upload(HTTPRequest $request)
@@ -102,12 +108,16 @@ class ImportField extends UploadField
             }
         }
 
-        $importResult = $this->importFromPOST($tmpfile, $splitHeader, $publishPages, $chosenFolderID);
-        if (is_array($importResult) && isset($importResult['error'])) {
-            return $this->errorResponse($importResult['error']);
-        }
-        if ($includeTOC) {
-            $this->writeTOC($publishPages, $preservedDocument);
+        try {
+            $importResult = $this->importFromPOST($tmpfile, $splitHeader, $publishPages, $chosenFolderID);
+            if (is_array($importResult) && isset($importResult['error'])) {
+                return $this->errorResponse($importResult['error']);
+            }
+            if ($includeTOC) {
+                $this->writeTOC($publishPages, $preservedDocument);
+            }
+        } catch (ValidationException $e) {
+            return $this->errorResponse($e->getMessage());
         }
 
         // Don't include an "error" key here, UploadField treats its presence as a failed upload.
@@ -168,32 +178,31 @@ class ImportField extends UploadField
         if ($page) {
             if ($page->Children()->Count() > 0) {
                 foreach ($page->Children() as $child) {
-                    $content .= '<li><a href="' . $child->Link() . '">' . $child->Title . '</a></li>';
+                    $content .= '<li><a href="' . Convert::raw2att($child->Link()) . '">' .
+                        Convert::raw2xml($child->Title) . '</a></li>';
                 }
                 $page->Content = $content . '</ul>';
             } else {
-                $doc = new DOMDocument();
-                $doc->loadHTML($page->Content);
-                $body = $doc->getElementsByTagName('body')->item(0);
-                $node = $body->firstChild;
+                $htmlValue = Injector::inst()->create(HTMLValue::class, $page->Content);
+                $node = $htmlValue->getBody()?->firstChild;
                 $h1 = $h2 = 1;
                 while ($node) {
                     if ($node instanceof DOMElement && $node->tagName == 'h1') {
                         $content .= '<li><a href="#h1.' . $h1 . '">' .
-                            trim(preg_replace('/\n|\r/', '', Convert::html2raw($node->textContent) ?? '') ?? '') .
+                            Convert::raw2xml($this->getHeadingText($node)) .
                             '</a></li>';
                         $node->setAttributeNode(new DOMAttr("id", "h1.".$h1));
                         $h1++;
                     } elseif ($node instanceof DOMElement && $node->tagName == 'h2') {
                         $content .= '<li class="menu-h2"><a href="#h2.' . $h2 . '">' .
-                            trim(preg_replace('/\n|\r/', '', Convert::html2raw($node->textContent) ?? '') ?? '') .
+                            Convert::raw2xml($this->getHeadingText($node)) .
                             '</a></li>';
                         $node->setAttributeNode(new DOMAttr("id", "h2.".$h2));
                         $h2++;
                     }
                     $node = $node->nextSibling;
                 }
-                $page->Content = $content . '</ul>' . $doc->saveHTML();
+                $page->Content = $content . '</ul>' . $htmlValue->getContent();
             }
 
             // Add in the link to the original document, if provided.
@@ -212,6 +221,14 @@ class ImportField extends UploadField
                 $page->publishRecursive();
             }
         }
+    }
+
+    /**
+     * Get the text of a heading on a single line, without any images which have been imported from it.
+     */
+    private function getHeadingText(DOMElement $heading): string
+    {
+        return trim(preg_replace(['/\[image [^\]]*\]/u', '/\s+/u'], ' ', $heading->textContent));
     }
 
     protected function getBodyText($doc, $node)
@@ -248,7 +265,12 @@ class ImportField extends UploadField
 
         if ($subtitle) {
             // Write the chapter page to a subpage.
-            $page = Page::get()->filter(['Title' => $subtitle, 'ParentID' => $record->ID])->first();
+            // Reuse an existing page, unless it was written for an earlier section with the same title.
+            $pages = Page::get()->filter(['Title' => $subtitle, 'ParentID' => $record->ID])->sort('Sort');
+            if ($this->writtenChildIDs) {
+                $pages = $pages->exclude('ID', $this->writtenChildIDs);
+            }
+            $page = $pages->first();
             if (!$page) {
                 $page = Page::create();
                 $page->ParentID = $record->ID;
@@ -262,6 +284,7 @@ class ImportField extends UploadField
             }
             $page->Content = $this->getBodyText($subdoc, $subnode);
             $page->write();
+            $this->writtenChildIDs[] = $page->ID;
             if ($publishPages) {
                 $page->publishRecursive();
             }
@@ -304,17 +327,28 @@ class ImportField extends UploadField
             return $content;
         }
 
+        $emptyError = ['error' => _t(
+            ServiceConnector::class . '.PROCESSFAILED',
+            'Could not process document, please double-check you uploaded a .doc or .docx format.',
+            'Document Converter processes Word documents into HTML.'
+        )];
+
         // Clean up with tidy (requires tidy module)
         $tidy = new Tidy();
         $tidy->parseString($content, ['output-xhtml' => true], 'utf8');
         $tidy->cleanRepair();
 
         $fragment = [];
-        foreach ($tidy->body()->child as $child) {
+        foreach ($tidy->body()?->child ?? [] as $child) {
             $fragment[] = $child->value;
         }
 
         $htmlValue = Injector::inst()->create(HTMLValue::class, implode("\n", $fragment));
+
+        if (trim(implode('', $fragment)) === '') {
+            $importer->cleanup();
+            return $emptyError;
+        }
 
         // Sanitise
         $santiser = Injector::inst()->create(HTMLEditorSanitiser::class, HTMLEditorConfig::get_active());
@@ -392,8 +426,6 @@ class ImportField extends UploadField
             '//*[' . implode(' | ', $headingXPath) . '][not(descendant-or-self::text() | descendant-or-self::img)]',
             // Anchors
             '//a[not(@href)]',
-            // BR tags
-            '//br'
         ];
 
         foreach ($clean as $query) {
@@ -415,64 +447,45 @@ class ImportField extends UploadField
         // Now split the document into portions by H1
         $body = $doc->getElementsByTagName('body')->item(0);
 
+        if (!$body || (trim($body->textContent) === '' && !$xpath->query('.//img', $body)->length)) {
+            return $emptyError;
+        }
+
+        $this->writtenChildIDs = [];
         $this->unusedChildren = [];
         foreach ($sourcePage->Children() as $child) {
             $this->unusedChildren[$child->ID] = $child;
         }
-
-        $documentImporterFieldError = false;
-
-        $documentImporterFieldErrorHandler = function (
-            $errno,
-            $errstr,
-            $errfile,
-            $errline
-        ) use ($documentImporterFieldError) {
-            $documentImporterFieldError = _t(
-                'SilverStripe\\DocumentConverter\\ServiceConnector.PROCESSFAILED',
-                'Could not process document, please double-check you uploaded a .doc or .docx format.',
-                'Document Converter processes Word documents into HTML.'
-            );
-
-            // Do not cascade the error through other handlers
-            return true;
-        };
-
-        set_error_handler($documentImporterFieldErrorHandler);
 
         $subtitle = null;
         $subdoc = new DOMDocument();
         $subnode = $subdoc->createElement('body');
         $node = $body->firstChild;
         $sort = 1;
+        $titleLength = Page::singleton()->dbObject('Title')->getSize();
         if ($splitHeader == 1 || $splitHeader == 2) {
-            while ($node && !$documentImporterFieldError) {
-                if ($node instanceof DOMElement && $node->tagName == 'h' . $splitHeader) {
-                    if ($subnode->hasChildNodes()) {
-                        $this->writeContent($subtitle, $subdoc, $subnode, $sort, $publishPages);
-                        $sort++;
-                    }
+            while ($node) {
+                // Headings without any text can't be used as a page title, so are treated as content
+                $heading = $node instanceof DOMElement && $node->tagName == 'h' . $splitHeader
+                    ? $this->getHeadingText($node)
+                    : '';
+                if ($heading !== '') {
+                    // The first section belongs to the main page. Write it even if it's empty, to replace old content.
+                    $this->writeContent($subtitle, $subdoc, $subnode, $sort, $publishPages);
+                    $sort++;
 
                     $subdoc = new DOMDocument();
                     $subnode = $subdoc->createElement('body');
-                    $subtitle = trim(preg_replace('/\n|\r/', '', Convert::html2raw($node->textContent) ?? '') ?? '');
+                    $subtitle = mb_substr($heading, 0, $titleLength);
                 } else {
                     $subnode->appendChild($subdoc->importNode($node, true));
                 }
 
                 $node = $node->nextSibling;
             }
+            $this->writeContent($subtitle, $subdoc, $subnode, $sort, $publishPages);
         } else {
             $this->writeContent($subtitle, $subdoc, $body, null, $publishPages);
-        }
-
-        if ($subnode->hasChildNodes() && !$documentImporterFieldError) {
-            $this->writeContent($subtitle, $subdoc, $subnode, null, $publishPages);
-        }
-
-        restore_error_handler();
-        if ($documentImporterFieldError) {
-            return ['error' => $documentImporterFieldError];
         }
 
         foreach ($this->unusedChildren as $child) {
@@ -497,13 +510,23 @@ class ImportField extends UploadField
 
         $folder = $chosenFolderID ? Folder::get()->byID($chosenFolderID) : null;
         foreach (iterator_to_array($xpath->query('//img')) as $img) {
-            $path = realpath($outputDir . '/' . rawurldecode($img->getAttribute('src')));
+            $src = $img->getAttribute('src');
+            // Leave images which aren't part of the document, e.g. https://example.com/image.png
+            if (preg_match('#^([a-z][a-z0-9+.-]*:|//)#i', $src)) {
+                continue;
+            }
+
+            $path = realpath($outputDir . '/' . rawurldecode($src));
+            $extension = strtolower(pathinfo((string)$path, PATHINFO_EXTENSION));
             // The src comes from the document, so make sure it can't be used to reach any other files.
             if (!$path
                 || !is_file($path)
                 || !str_starts_with($path, $outputDir . DIRECTORY_SEPARATOR)
-                || File::get_app_category(pathinfo($path, PATHINFO_EXTENSION)) !== 'image'
+                || File::get_app_category($extension) !== 'image'
+                || !in_array($extension, File::getAllowedExtensions())
             ) {
+                // It can't be stored, so would only show as a broken image
+                $img->parentNode->removeChild($img);
                 continue;
             }
 

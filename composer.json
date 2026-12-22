@@ -4,19 +4,18 @@
     "type": "silverstripe-vendormodule",
     "license": "BSD-3-Clause",
     "keywords": [
-        "silverstripe",
-        "cwp"
+        "silverstripe"
     ],
     "require": {
         "php": "^8.3",
+        "ext-curl": "*",
+        "ext-tidy": "*",
+        "ext-zip": "*",
         "silverstripe/cms": "^6",
         "silverstripe/admin": "^3",
         "silverstripe/asset-admin": "^3"
     },
     "require-dev": {
-        "ext-curl": "*",
-        "ext-tidy": "*",
-        "ext-zip": "*",
         "phpunit/phpunit": "^11.3",
         "squizlabs/php_codesniffer": "^3",
         "silverstripe/standards": "^1",

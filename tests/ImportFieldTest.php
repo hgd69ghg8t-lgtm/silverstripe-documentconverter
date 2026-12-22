@@ -3,6 +3,7 @@
 namespace SilverStripe\DocumentConverter\Tests;
 
 use Page;
+use PHPUnit\Framework\Attributes\DataProvider;
 use SilverStripe\Assets\Dev\TestAssetStore;
 use SilverStripe\Assets\Filesystem;
 use SilverStripe\Assets\Image;
@@ -136,6 +137,132 @@ class ImportFieldTest extends SapphireTest
         $this->import($this->createPage());
 
         $this->assertNull(Image::get()->find('Name', $name));
+    }
+
+    public function testRepeatedHeadingsCreateSeparatePages()
+    {
+        MockDocvertService::$result = '<h1>Summary</h1><p>First</p><h1>Summary</h1><p>Second</p>';
+        $page = $this->createPage();
+        // Importing again should reuse the pages rather than adding more
+        foreach ([1, 2] as $ignored) {
+            $this->import($page, ['SplitHeader' => 1]);
+            $children = $this->reload($page)->Children()->sort('Sort')->toArray();
+            $this->assertCount(2, $children);
+            $this->assertStringContainsString('First', $children[0]->Content);
+            $this->assertStringContainsString('Second', $children[1]->Content);
+        }
+    }
+
+    public function testSplitImportOrdersReusedChildren()
+    {
+        MockDocvertService::$result = '<p>Intro</p><h1>A</h1><p>a</p><h1>B</h1><p>b</p><h1>C</h1><p>c</p>';
+        $page = $this->createPage();
+        $this->createChild($page, 'C');
+        $this->import($page, ['SplitHeader' => 1]);
+
+        $this->assertSame(['A', 'B', 'C'], $this->reload($page)->Children()->sort('Sort')->column('Title'));
+    }
+
+    public function testSplitImportWithoutIntroductionClearsContent()
+    {
+        MockDocvertService::$result = '<h1>One</h1><p>First</p>';
+        $page = $this->createPage();
+        $this->import($page, ['SplitHeader' => 1]);
+
+        $this->assertSame('', trim($this->reload($page)->Content ?? ''));
+    }
+
+    public function testHeadingTitles()
+    {
+        $long = trim(str_repeat('Māori heading ', 30));
+        MockDocvertService::$result = '<p>Intro</p><h1>Part one<br />Beginning</h1><p>First</p>'
+            . '<h1>' . $long . '</h1><p>Second</p>'
+            . '<h1><img src="https://example.com/a.png" alt="" /></h1><p>Third</p>';
+        $page = $this->createPage();
+        $response = $this->import($page, ['SplitHeader' => 1]);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $children = $this->reload($page)->Children()->sort('Sort')->toArray();
+        $this->assertCount(2, $children);
+        $this->assertSame('Part one Beginning', $children[0]->Title);
+        $this->assertSame(mb_substr($long, 0, 255), $children[1]->Title);
+        // A heading without any text can't be used as a title, so it stays in the current section
+        $this->assertStringContainsString('Third', $children[1]->Content);
+        $this->assertStringContainsString('Intro', $this->reload($page)->Content);
+    }
+
+    public function testImagesInHeadings()
+    {
+        $name = uniqid('documentconverter') . '.png';
+        $this->createImageFile($this->dir . '/output/' . $name);
+        $img = '<img src="' . $name . '" />';
+        MockDocvertService::$result = "<p>Intro</p><h1>$img</h1><h1>$img Title</h1><p>First</p>";
+        $page = $this->createPage();
+        $this->import($page, ['SplitHeader' => 1]);
+
+        $this->assertSame(['Title'], $this->reload($page)->Children()->column('Title'));
+        $this->assertStringContainsString('[image', $this->reload($page)->Content);
+    }
+
+    public function testLineBreaksAreKept()
+    {
+        MockDocvertService::$result = '<p>12 High Street<br />Wellington</p><p><br /></p>';
+        $page = $this->createPage();
+        $this->import($page);
+
+        $this->assertMatchesRegularExpression(
+            '#^<p>12 High Street<br ?/?>\s*Wellington</p>$#',
+            trim($this->reload($page)->Content)
+        );
+    }
+
+    public static function provideEmptyDocument(): array
+    {
+        return [
+            'nothing' => [''],
+            'only empty elements' => ['<p></p><h1></h1>'],
+        ];
+    }
+
+    #[DataProvider('provideEmptyDocument')]
+    public function testEmptyDocumentIsReported(string $html)
+    {
+        MockDocvertService::$result = $html;
+        $page = $this->createPage();
+        $child = $this->createChild($page, 'Old');
+        $response = $this->import($page, ['SplitHeader' => 1, 'IncludeTOC' => 1]);
+
+        $this->assertSame(400, $response->getStatusCode());
+        $this->assertSame('error', json_decode($response->getBody(), true)['message']['type']);
+        $this->assertStringContainsString('pre-import', $this->reload($page)->Content);
+        $this->assertNotNull(Page::get()->byID($child->ID));
+        $this->assertDirectoryDoesNotExist($this->dir . '/output');
+    }
+
+    public function testTableOfContentsKeepsSpecialCharacters()
+    {
+        MockDocvertService::$result = '<h1>Café &amp; “bar”</h1><p>Māori</p>';
+        $page = $this->createPage();
+        $this->import($page, ['IncludeTOC' => 1]);
+
+        $content = $this->reload($page)->Content;
+        $this->assertStringContainsString('<a href="#h1.1">Café &amp; “bar”</a>', $content);
+        $this->assertStringContainsString('Māori', $content);
+    }
+
+    public function testUnsupportedImagesAreRemoved()
+    {
+        file_put_contents($this->dir . '/output/drawing.emf', 'x');
+        file_put_contents($this->dir . '/output/drawing.ps', 'x');
+        MockDocvertService::$result = '<p>Hi <img src="drawing.emf" /><img src="drawing.ps" />'
+            . '<img src="https://example.com/a.png" alt="" /></p>';
+        $page = $this->createPage();
+        $response = $this->import($page);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $content = $this->reload($page)->Content;
+        $this->assertStringNotContainsString('drawing', $content);
+        $this->assertStringContainsString('https://example.com/a.png', $content);
     }
 
     private function createImageFile(string $path): void
