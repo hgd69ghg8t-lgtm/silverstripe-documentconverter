@@ -3,7 +3,7 @@
 Imports Word documents into Silverstripe CMS pages, including headings, tables and images.
 
 > [!NOTE]
-> This is an independently updated fork of [silverstripe/silverstripe-documentconverter](https://github.com/silverstripe/silverstripe-documentconverter). It is **not maintained, supported or endorsed by Silverstripe**. Please report problems with this version [here](https://github.com/hgd69ghg8t-lgtm/silverstripe-documentconverter/issues), not to Silverstripe.
+> This is an independently updated fork of [silverstripe/silverstripe-documentconverter](https://github.com/silverstripe/silverstripe-documentconverter). It is **not maintained, supported or endorsed by Silverstripe**. Please don't report problems with this version to Silverstripe.
 
 ## What's changed
 
