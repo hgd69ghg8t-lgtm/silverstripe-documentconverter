@@ -123,6 +123,32 @@ class ImportedContentTest extends SapphireTest
         $this->assertCount(5, $xpath->query('//p'), 'Empty paragraphs are still removed');
     }
 
+    /**
+     * The converter in the README is Pandoc, which makes a span of each bookmark.
+     */
+    #[DataProvider('provideEditor')]
+    public function testBookmarksOfPandocAreKept(string $editor)
+    {
+        $this->useEditor($editor);
+        $content = $this->import(
+            '<p><a href="#visitors">A</a> <a href="#fee">B</a> <a href="#alone">C</a> <a href="#within">D</a></p>'
+            . '<p><span id="visitors" class="anchor"></span>Visitors: 200</p>'
+            . '<p>The <span id="fee">fee</span> is $15</p>'
+            // The only thing in its paragraph, which is removed for being empty
+            . '<p><span id="alone" class="anchor"></span></p><h2>Costs</h2>'
+            . '<p><a href="https://example.com/"><span id="within" class="anchor"></span>Website</a></p>'
+        )->Content;
+
+        foreach ([$content, $this->saveInEditor($content)] as $html) {
+            $this->assertLinksWork($html);
+            $xpath = $this->parse($html);
+            $this->assertCount(1, $xpath->query('//p[starts-with(., "Visitors")]//*[@id="visitors"]'), $html);
+            $this->assertCount(1, $xpath->query('//h2//*[@id="alone"]'), $html);
+            $this->assertCount(1, $xpath->query('//a[@href="https://example.com/"][. = "Website"]'), $html);
+            $this->assertMatchesRegularExpression('/The\s+fee\s+is/', strip_tags($html));
+        }
+    }
+
     #[DataProvider('provideEditor')]
     public function testIdsAreKeptOnWhateverLinksCanLeadTo(string $editor)
     {

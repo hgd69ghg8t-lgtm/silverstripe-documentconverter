@@ -771,6 +771,8 @@ class ImportField extends UploadField
             return $emptyError;
         }
 
+        $this->keepBookmarks($htmlValue);
+
         // Sanitise
         $config = $this->getSanitiserConfig();
         $santiser = Injector::inst()->create(HTMLEditorSanitiser::class, $this->getImportConfig($config));
@@ -1307,6 +1309,27 @@ class ImportField extends UploadField
             }
         }
         $element->remove();
+    }
+
+    /**
+     * Turn the spans which links lead to into anchors, as editors often remove a span which is empty or has no style.
+     * Pandoc makes one of each bookmark. What's in the span is kept.
+     */
+    private function keepBookmarks(HTMLValue $htmlValue): void
+    {
+        $xpath = new DOMXPath($htmlValue->getDocument());
+        foreach (iterator_to_array($xpath->query('//span[@id]')) as $span) {
+            $id = $span->getAttribute('id');
+            $span->removeAttribute('id');
+            if ($id === '') {
+                continue;
+            }
+            $anchor = $span->ownerDocument->createElement('a');
+            $anchor->setAttribute('id', $id);
+            // An anchor can't be inside a link, so it goes in front of it
+            $before = $xpath->query('ancestor::a[last()]', $span)->item(0) ?? $span;
+            $before->parentNode->insertBefore($anchor, $before);
+        }
     }
 
     /**
