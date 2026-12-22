@@ -37,6 +37,11 @@ class ImportedContentTest extends SapphireTest
 
     protected $usesDatabase = true;
 
+    private const NOTES = '<h2>Footnotes</h2><ol>'
+        . '<li id="doc-footnote-1"><p>Note one. <a href="#doc-footnote-ref-1">Back to text</a></p></li>'
+        . '<li id="doc-footnote-2"><p>Note two. <a href="#doc-footnote-ref-2">Back to text</a></p></li>'
+        . '<li id="doc-endnote-3"><p>Note three. <a href="#doc-endnote-ref-3">Back to text</a></p></li></ol>';
+
     private string $dir;
 
     private string $editorConfig;
@@ -305,6 +310,164 @@ class ImportedContentTest extends SapphireTest
                 }
             }
         }
+    }
+
+    public static function provideSplit(): array
+    {
+        $cases = [];
+        foreach ([1, 2] as $level) {
+            foreach (static::provideEditor() as $name => $editor) {
+                $cases["heading $level, $name"] = [$level, ...$editor];
+            }
+        }
+        return $cases;
+    }
+
+    #[DataProvider('provideSplit')]
+    public function testNotesMoveToThePageWhichRefersToThem(int $level, string $editor)
+    {
+        $this->useEditor($editor);
+        $ref = fn (string $id, int $number) => '<sup><a href="#doc-' . $id . '-' . $number . '" id="doc-' . $id
+            . '-ref-' . $number . '">[' . $number . ']</a></sup>';
+        $page = $this->import(
+            "<p>Intro{$ref('footnote', 1)}</p>"
+            . "<h$level id=\"doc-one\">One{$ref('footnote', 2)}</h$level><p>First</p>"
+            . "<h$level>Two</h$level><p>Second</p>"
+            . "<h$level>Three</h$level><p>Third{$ref('endnote', 3)}</p>" . static::NOTES,
+            ['SplitHeader' => $level],
+            $result
+        );
+
+        $children = $page->AllChildren()->sort('Sort')->toArray();
+        $this->assertSame(['One', 'Two', 'Three'], array_column(array_map(fn ($c) => $c->toMap(), $children), 'Title'));
+        $expected = ['Note one' => $page, 'Note two' => $children[0], 'Note three' => $children[2]];
+        foreach ([$page, ...$children] as $imported) {
+            foreach ($expected as $note => $home) {
+                $this->assertSame($home === $imported, str_contains($imported->Content, $note), $imported->Content);
+            }
+            $this->assertLinksWork($imported->Content);
+        }
+        // They keep their numbers, under a heading which says what they are
+        $this->assertStringContainsString('<h2>Footnotes</h2>', $page->Content);
+        $heading = $level + 1;
+        $this->assertStringContainsString("<h$heading>Footnotes</h$heading>", $children[0]->Content);
+        $this->assertStringContainsString("<h$heading>Endnotes</h$heading>", $children[2]->Content);
+        $this->assertStringContainsString('<ol start="2"', $children[0]->Content);
+        $this->assertStringContainsString('<ol start="3"', $children[2]->Content);
+        $this->assertStringNotContainsString('<ol', $children[1]->Content);
+        $this->assertSame([0, 0, []], [$result['removedLinks'], $result['unplacedNotes'], $result['notices']]);
+    }
+
+    public function testNotesOfAPageDoNotNeedToFollowEachOther()
+    {
+        $page = $this->import(
+            '<h1>One</h1><p><a href="#doc-footnote-1" id="doc-footnote-ref-1">[1]</a> '
+            . '<a href="#doc-endnote-3" id="doc-endnote-ref-3">[3]</a></p>'
+            . '<h1>Two</h1><p><a href="#doc-footnote-2" id="doc-footnote-ref-2">[2]</a></p>' . static::NOTES,
+            ['SplitHeader' => 1]
+        );
+        $children = $page->AllChildren()->sort('Sort')->toArray();
+        $lists = $this->parse($children[0]->Content)->query('//ol');
+        $this->assertCount(2, $lists);
+        $this->assertSame('3', $lists->item(1)->getAttribute('start'));
+        $this->assertStringContainsString('<h2>Footnotes and endnotes</h2>', $children[0]->Content);
+        $this->assertStringContainsString('Note two', $children[1]->Content);
+        array_map(fn ($child) => $this->assertLinksWork($child->Content), $children);
+    }
+
+    public function testLinksToOtherPagesAreRemovedAndReported()
+    {
+        $page = $this->import(
+            '<h1 id="doc-one">One</h1><p><a href="#doc-footnote-1" id="doc-footnote-ref-1">[1]</a> '
+            . '<a href="#doc-two">See two</a> <a href="#doc-one">Top</a></p><h1 id="doc-two">Two</h1>'
+            . '<p>Second <a href="#doc-footnote-1">[1]</a> <a href="#doc-missing">Missing</a></p>' . static::NOTES,
+            ['SplitHeader' => 1],
+            $result
+        );
+        [$one, $two] = $page->AllChildren()->sort('Sort')->toArray();
+        $this->assertStringContainsString('Note one', $one->Content);
+        $this->assertStringContainsString('See two', $one->Content);
+        $this->assertStringNotContainsString('#doc-two', $one->Content);
+        $this->assertStringContainsString('<a href="#doc-one">Top</a>', $one->Content);
+        $this->assertLinksWork($one->Content);
+        // Nothing refers to these two, so they're with the last section
+        $this->assertStringContainsString('Note two', $two->Content);
+        $this->assertStringContainsString('Note three', $two->Content);
+        $this->assertStringContainsString('Second [1]', $two->Content);
+        $this->assertStringNotContainsString('#doc-footnote', $two->Content);
+        // This one didn't lead anywhere in the document either
+        $this->assertStringContainsString('#doc-missing', $two->Content);
+
+        $this->assertSame(4, $result['removedLinks']);
+        $this->assertSame(2, $result['unplacedNotes']);
+        $this->assertCount(2, $result['notices']);
+        $this->assertStringContainsString('4', $result['notices'][0]);
+    }
+
+    /**
+     * The converter in the README is Pandoc. Its notes have other ids, and are in an element of their own.
+     */
+    #[DataProvider('provideWrapper')]
+    public function testNotesOfPandocMoveToo(string $editor, array $extraElements, string $wrapper)
+    {
+        $this->useEditor($editor);
+        if ($extraElements) {
+            $elements = array_fill_keys(['p', 'h1', 'h2', 'ol', 'li', 'sup', 'hr', 'a', ...$extraElements], [
+                'attributes' => array_fill_keys(['id', 'href', 'start', 'role'], true),
+            ]);
+            HTMLEditorConfig::set_config('content-test', (new TextAreaConfig())->setElementRulesFromArray($elements));
+            HTMLEditorConfig::set_active_identifier('content-test');
+        }
+        $ref = fn (int $number) => '<a href="#fn' . $number . '" class="footnote-ref" id="fnref' . $number
+            . '" role="doc-noteref"><sup>' . $number . '</sup></a>';
+        $note = fn (int $number, string $text) => '<li id="fn' . $number . '"><p>' . $text . '<a href="#fnref' . $number
+            . '" class="footnote-back" role="doc-backlink">↩︎</a></p></li>';
+        $page = $this->import(
+            "<p>Intro{$ref(1)}</p><h1 id=\"one\">One{$ref(2)}</h1><p>First</p><h1 id=\"two\">Two</h1><p>Second</p>"
+            . "<$wrapper id=\"footnotes\" class=\"footnotes\" role=\"doc-endnotes\"><hr /><ol>"
+            . $note(1, 'Note one.') . $note(2, 'Note two.') . $note(3, 'Note three.') . "</ol></$wrapper>",
+            ['SplitHeader' => 1],
+            $result
+        );
+
+        [$one, $two] = $page->AllChildren()->sort('Sort')->toArray();
+        // The number of a note isn't part of the title
+        $this->assertSame('One', $one->Title);
+        $expected = ['Note one' => $page, 'Note two' => $one, 'Note three' => $two];
+        foreach ([$page, $one, $two] as $imported) {
+            foreach ($expected as $text => $home) {
+                $this->assertSame($home === $imported, str_contains($imported->Content, $text), $imported->Content);
+            }
+            $this->assertLinksWork($imported->Content);
+            $this->assertStringContainsString('<h2>Footnotes</h2>', $imported->Content);
+            // What was around the list is gone, along with the line above it
+            $this->assertStringNotContainsString('<hr', $imported->Content);
+            $this->assertStringNotContainsString("<$wrapper", $imported->Content);
+        }
+        // Nothing refers to the third note, so there's no way back from it
+        $this->assertSame([1, 1], [$result['removedLinks'], $result['unplacedNotes']]);
+    }
+
+    public static function provideWrapper(): array
+    {
+        return [
+            'TinyMCE' => ['cms', [], 'aside'],
+            'no editor rules' => ['none', [], 'aside'],
+            'editor which allows aside' => ['none', ['aside'], 'aside'],
+            'editor which allows section' => ['none', ['section'], 'section'],
+        ];
+    }
+
+    public function testNotesStayWhereTheyAreWithoutSplitting()
+    {
+        $content = $this->import(
+            '<h1>One</h1><p><a href="#doc-footnote-1" id="doc-footnote-ref-1">[1]</a></p>' . static::NOTES,
+            [],
+            $result
+        )->Content;
+        $this->assertStringContainsString('<h2>Footnotes</h2>', $content);
+        $this->assertStringContainsString('Note three', $content);
+        $this->assertSame([], $result['notices']);
     }
 
     /**

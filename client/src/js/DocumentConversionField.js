@@ -64,6 +64,21 @@ const getConfirmation = () => {
   return `${messages.title}\n\n${details.join(' ')}`;
 };
 
+/**
+ * Show what the server said about an import which worked, such as how many links had to be removed.
+ */
+const showNotices = (file) => {
+  let notices;
+  try {
+    notices = JSON.parse(file.xhr.response)[0].notices;
+  } catch (error) {
+    // The import worked, there's just nothing to add
+  }
+  (Array.isArray(notices) ? notices : []).forEach((text) => {
+    jQuery.noticeAdd({ text, type: 'warning', stay: true });
+  });
+};
+
 const getQueuedId = (file) => file._queuedId; // eslint-disable-line no-underscore-dangle
 
 const documentImportDropzone = (AssetDropzone) => function DocumentImportDropzone(props) {
@@ -95,6 +110,11 @@ const documentImportDropzone = (AssetDropzone) => function DocumentImportDropzon
     }
   };
 
+  const onSuccess = (file) => {
+    showNotices(file);
+    reloadPage();
+  };
+
   return (
     <AssetDropzone
       {...props}
@@ -102,7 +122,7 @@ const documentImportDropzone = (AssetDropzone) => function DocumentImportDropzon
       canFileUpload={canFileUpload}
       onError={onError}
       updateFormData={updateFormData}
-      onSuccess={reloadPage}
+      onSuccess={onSuccess}
     />
   );
 };

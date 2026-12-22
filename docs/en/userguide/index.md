@@ -29,7 +29,9 @@ The interface will allow you to fine tune your import options. Set up the option
 * *Split document into pages*: scans the document looking for level 1 or level 2 headings and
   puts each subsection into separate child page. It will cause the conversion process to
   replace the existing children pages completely. The initial part of the document until the
-  first header occurrence will be added to the main page instead.
+  first header occurrence will be added to the main page instead. Footnotes and endnotes move to the page which
+  refers to them. A link to a place which ends up on another page is removed, and its text is kept: you'll be told
+  how many there were.
 * *Keep the original document*: prevents the removal of the uploaded document. The document will become
   available in the *Files* section of the CMS, and the *Import* tab will show which document the page was
   last imported from. Also, if the TOC has been enabled, the link will be automatically added to the main page,

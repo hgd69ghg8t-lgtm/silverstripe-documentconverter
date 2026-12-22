@@ -60,7 +60,6 @@ use Tidy;
  */
 class ImportField extends UploadField
 {
-
     /**
      * The styles which do the same as the "type" attribute of a list.
      */
@@ -70,6 +69,18 @@ class ImportField extends UploadField
         'i' => 'lower-roman',
         'I' => 'upper-roman',
     ];
+
+    /**
+     * The ID of a footnote or an endnote, which conversion services give to its item in the list of notes. Pandoc's
+     * are "fn1", and others are "doc-footnote-1" or "doc-endnote-1".
+     */
+    private const NOTE_ID = '/^(doc-(footnote|endnote)-|fn\d+$)/';
+
+    /**
+     * XPath for the elements which text can go straight into.
+     */
+    private const TEXT_BLOCK = 'self::p or self::h1 or self::h2 or self::h3 or self::h4 or self::h5 or self::h6 '
+        . 'or self::li or self::td or self::th';
 
     private static $allowed_actions = ['upload'];
 
@@ -155,6 +166,16 @@ class ImportField extends UploadField
      * @var File[]
      */
     private array $storedFiles = [];
+
+    /**
+     * The number of links the current import removed, as they lead to something which is now on another page.
+     */
+    private int $removedLinks = 0;
+
+    /**
+     * The number of footnotes and endnotes which the current import couldn't find a reference to.
+     */
+    private int $unplacedNotes = 0;
 
     /**
      * The file of the document which the current import discarded: its "Filename", "Hash" and "Visibility", and
@@ -299,6 +320,8 @@ class ImportField extends UploadField
         $this->storedFiles = [];
         $this->discardedAsset = null;
         $this->shortcodes = [];
+        $this->removedLinks = 0;
+        $this->unplacedNotes = 0;
         try {
             DB::get_conn()->withTransaction(function () use (
                 $tmpfile,
@@ -358,7 +381,37 @@ class ImportField extends UploadField
             'name' => $tmpfile['name'],
             'size' => $tmpfile['size'] ?? null,
             'type' => $tmpfile['type'] ?? null,
+            'removedLinks' => $this->removedLinks,
+            'unplacedNotes' => $this->unplacedNotes,
+            'notices' => $this->getNotices(),
         ]]);
+    }
+
+    /**
+     * What to tell the user about an import which worked.
+     *
+     * @return string[]
+     */
+    private function getNotices(): array
+    {
+        $notices = [];
+        if ($this->removedLinks) {
+            $notices[] = _t(
+                __CLASS__ . '.LINKS_REMOVED',
+                'The document was imported. Links to a place which is now on another page were removed, '
+                    . 'and their text was kept: {count}.',
+                ['count' => $this->removedLinks]
+            );
+        }
+        if ($this->unplacedNotes) {
+            $notices[] = _t(
+                __CLASS__ . '.NOTES_UNPLACED',
+                'The document was imported. Footnotes or endnotes without a reference in the text were put on '
+                    . 'the last page: {count}.',
+                ['count' => $this->unplacedNotes]
+            );
+        }
+        return $notices;
     }
 
     /**
@@ -558,6 +611,13 @@ class ImportField extends UploadField
      */
     private function getHeadingText(DOMElement $heading): string
     {
+        $heading = $heading->cloneNode(true);
+        // The numbers which refer to notes aren't part of what the heading says
+        foreach (iterator_to_array($heading->getElementsByTagName('a')) as $link) {
+            if (preg_match(ImportField::NOTE_ID, ltrim($link->getAttribute('href'), '#'))) {
+                $link->remove();
+            }
+        }
         $text = str_replace(array_keys($this->shortcodes), ' ', $heading->textContent);
         return trim(preg_replace(['/\[image [^\]]*\]/u', '/\s+/u'], ' ', $text));
     }
@@ -805,7 +865,8 @@ class ImportField extends UploadField
             foreach ($nodes as $node) {
                 if ($node->parentNode) {
                     $targets = iterator_to_array($xpath->query('.//a[@id or @name]', $node));
-                    if ($targets && !$this->moveLinkTargets($xpath, $targets, $node)) {
+                    $next = $xpath->query('following::*[' . ImportField::TEXT_BLOCK . '][1]', $node)->item(0);
+                    if ($targets && !$this->moveLinkTargets($targets, $next)) {
                         // There's nowhere else for links to lead to
                         continue;
                     }
@@ -828,35 +889,18 @@ class ImportField extends UploadField
             $this->unusedChildren[$child->ID] = $child;
         }
 
-        $subtitle = null;
-        $subdoc = new DOMDocument();
-        $subnode = $subdoc->createElement('body');
-        $node = $body->firstChild;
-        $sort = 1;
-        $titleLength = Page::singleton()->dbObject('Title')->getSize();
         if ($splitHeader == 1 || $splitHeader == 2) {
-            while ($node) {
-                // Headings without any text can't be used as a page title, so are treated as content
-                $heading = $node instanceof DOMElement && $node->tagName == 'h' . $splitHeader
-                    ? $this->getHeadingText($node)
-                    : '';
-                if ($heading !== '') {
-                    // The first section belongs to the main page. Write it even if it's empty, to replace old content.
-                    $this->writeContent($subtitle, $subdoc, $subnode, $sort, $publishPages);
-                    $sort++;
-
-                    $subdoc = new DOMDocument();
-                    $subnode = $subdoc->createElement('body');
-                    $subtitle = mb_substr($heading, 0, $titleLength);
-                } else {
-                    $subnode->appendChild($subdoc->importNode($node, true));
-                }
-
-                $node = $node->nextSibling;
+            $sort = 1;
+            $titleLength = Page::singleton()->dbObject('Title')->getSize();
+            // The first section belongs to the main page. Write it even if it's empty, to replace old content.
+            foreach ($this->splitIntoSections($xpath, $body, (int)$splitHeader) as $section) {
+                $this->keepListNumbering(new DOMXPath($section['doc']), $config->getElementRuleSet());
+                $subtitle = $section['title'] === null ? null : mb_substr($section['title'], 0, $titleLength);
+                $this->writeContent($subtitle, $section['doc'], $section['body'], $sort, $publishPages);
+                $sort++;
             }
-            $this->writeContent($subtitle, $subdoc, $subnode, $sort, $publishPages);
         } else {
-            $this->writeContent($subtitle, $subdoc, $body, null, $publishPages);
+            $this->writeContent(null, $doc, $body, null, $publishPages);
         }
 
         foreach ($this->unusedChildren as $child) {
@@ -866,6 +910,212 @@ class ImportField extends UploadField
         }
 
         $sourcePage->write();
+    }
+
+    /**
+     * Split a document at each heading of a level. The headings become the titles of the sections, and what's in front
+     * of the first one is a section without a title.
+     *
+     * Each section ends up on a page of its own. Notes move to the first section which refers to them, and links to
+     * something in another section are removed.
+     *
+     * @return array[] The "title" of each section, and the "doc" and "body" with its content.
+     */
+    private function splitIntoSections(DOMXPath $xpath, DOMElement $body, int $level): array
+    {
+        $notes = $this->takeNotes($xpath, $body);
+        $sections = [$this->createSection(null)];
+        foreach (iterator_to_array($body->childNodes) as $node) {
+            // Headings without any text can't be used as a page title, so are treated as content
+            $title = $node instanceof DOMElement && $node->tagName === 'h' . $level
+                ? $this->getHeadingText($node)
+                : '';
+            if ($title !== '') {
+                $sections[] = $this->createSection($title, $node);
+            } else {
+                $section = end($sections);
+                $section['body']->appendChild($section['doc']->importNode($node, true));
+            }
+        }
+
+        $this->placeNotes($sections, $notes);
+
+        // Everything in the document which a link can lead to
+        $targets = [];
+        foreach ($xpath->query('//*[@id] | //a[@name]') as $target) {
+            $targets[$target->getAttribute('id')] = $targets[$target->getAttribute('name')] = true;
+        }
+        foreach ($notes as $note) {
+            foreach ($xpath->query('descendant-or-self::*[@id]', $note) as $target) {
+                $targets[$target->getAttribute('id')] = true;
+            }
+        }
+        foreach ($sections as $section) {
+            $this->keepHeadingTargets($section);
+            $this->removeLinksToOtherSections($section, $targets);
+        }
+        return $sections;
+    }
+
+    /**
+     * @param DOMElement|null $heading The heading which the section starts with. It isn't part of the content.
+     */
+    private function createSection(?string $title, ?DOMElement $heading = null): array
+    {
+        $doc = new DOMDocument();
+        $body = $doc->appendChild($doc->createElement('body'));
+        return ['title' => $title, 'heading' => $heading, 'doc' => $doc, 'body' => $body];
+    }
+
+    /**
+     * Take the list of footnotes and endnotes off the end of a document, along with the heading in front of it.
+     *
+     * @return DOMElement[] The notes, keyed by their number.
+     */
+    private function takeNotes(DOMXPath $xpath, DOMElement $body): array
+    {
+        // Pandoc puts the list in an element of its own, which is still there if the editor allows it
+        $wrapper = $xpath->query('*[last()][self::aside or self::section or self::div]', $body)->item(0);
+        $list = $xpath->query('*[last()][self::ol]', $wrapper ?? $body)->item(0);
+        $first = $list ? $xpath->query('*[1]', $list)->item(0) : null;
+        if (!$first || !preg_match(ImportField::NOTE_ID, $first->getAttribute('id'))) {
+            return [];
+        }
+        $heading = $xpath->query('preceding-sibling::*[1][self::h2]', $list)->item(0);
+        if ($heading && preg_match('/^(Footnotes|Endnotes|Footnotes and endnotes)$/', trim($heading->textContent))) {
+            $heading->remove();
+        }
+        $line = $xpath->query('preceding-sibling::*[1][self::hr]', $list)->item(0);
+        $line?->remove();
+        $notes = [];
+        $number = (int)($list->getAttribute('start') ?: 1);
+        foreach (iterator_to_array($xpath->query('li', $list)) as $note) {
+            $notes[$number++] = $note;
+        }
+        $list->remove();
+        if ($wrapper && trim($wrapper->textContent) === '' && !$wrapper->getElementsByTagName('*')->length) {
+            $wrapper->remove();
+        }
+        return $notes;
+    }
+
+    /**
+     * Put each note at the end of the first section which refers to it, with the number it had. Those which nothing
+     * refers to go to the last section.
+     *
+     * @param DOMElement[] $notes
+     */
+    private function placeNotes(array $sections, array $notes): void
+    {
+        // The first section which has a link to each place
+        $home = [];
+        foreach ($sections as $index => $section) {
+            foreach ([$section['heading'], $section['body']] as $element) {
+                foreach ($element?->getElementsByTagName('a') ?? [] as $link) {
+                    $home[$link->getAttribute('href')] ??= $index;
+                }
+            }
+        }
+
+        $placed = [];
+        foreach ($notes as $number => $note) {
+            $index = $home['#' . $note->getAttribute('id')] ?? null;
+            if ($index === null) {
+                $index = array_key_last($sections);
+                $this->unplacedNotes++;
+            }
+            $placed[$index][$number] = $note;
+        }
+
+        foreach ($placed as $index => $sectionNotes) {
+            ['doc' => $doc, 'body' => $body, 'heading' => $heading] = $sections[$index];
+            // One level below the heading of the section
+            $heading ??= (new DOMXPath($doc))
+                ->query('//*[self::h1 or self::h2 or self::h3 or self::h4 or self::h5 or self::h6]')->item(0);
+            $level = $heading instanceof DOMElement ? (int)substr($heading->tagName, 1) : 1;
+            $ids = implode(' ', array_map(fn ($note) => $note->getAttribute('id'), $sectionNotes));
+            $text = !str_contains($ids, 'endnote-')
+                ? 'Footnotes'
+                : (str_contains($ids, 'footnote-') ? 'Footnotes and endnotes' : 'Endnotes');
+            $body->appendChild($doc->createElement('h' . min(6, $level + 1), $text));
+
+            $list = null;
+            $last = null;
+            foreach ($sectionNotes as $number => $note) {
+                // Another list is needed when a number is left out
+                if ($number - 1 !== $last) {
+                    $list = $body->appendChild($doc->createElement('ol'));
+                    $list->setAttribute('start', (string)$number);
+                }
+                $list->appendChild($doc->importNode($note, true));
+                $last = $number;
+            }
+        }
+    }
+
+    /**
+     * The heading of a section becomes the title of its page. Keep what the links of the section lead to in it, by
+     * putting anchors at the start of the content.
+     */
+    private function keepHeadingTargets(array $section): void
+    {
+        if (!$section['heading']) {
+            return;
+        }
+        $xpath = new DOMXPath($section['doc']);
+        $targets = [];
+        $heading = (new DOMXPath($section['heading']->ownerDocument))
+            ->query('descendant-or-self::*[@id or @name]', $section['heading']);
+        foreach ($heading as $element) {
+            foreach (array_unique([$element->getAttribute('id'), $element->getAttribute('name')]) as $id) {
+                if ($id !== '' && $this->hasLinkTo($xpath, $id)) {
+                    $targets[] = $target = $section['doc']->createElement('a');
+                    $target->setAttribute('id', $id);
+                }
+            }
+        }
+        $block = $xpath->query('descendant::*[' . ImportField::TEXT_BLOCK . '][1]', $section['body'])->item(0);
+        $this->moveLinkTargets($targets, $block);
+    }
+
+    private function hasLinkTo(DOMXPath $xpath, string $id): bool
+    {
+        foreach ($xpath->query('//a[starts-with(@href, "#")]') as $link) {
+            if ($link->getAttribute('href') === '#' . $id) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Remove the links which lead to something that's now on another page. Their text is kept.
+     *
+     * @param array $targets Everything in the document which a link can lead to, as the keys.
+     */
+    private function removeLinksToOtherSections(array $section, array $targets): void
+    {
+        $xpath = new DOMXPath($section['doc']);
+        $own = [];
+        foreach ($xpath->query('//*[@id] | //a[@name]') as $target) {
+            $own[$target->getAttribute('id')] = $own[$target->getAttribute('name')] = true;
+        }
+        foreach (iterator_to_array($xpath->query('//a[starts-with(@href, "#")]')) as $link) {
+            $id = substr($link->getAttribute('href'), 1);
+            if ($id === '' || isset($own[$id])) {
+                continue;
+            }
+            // A link which didn't lead anywhere in the document either is left as it was, unless it's the way back from
+            // a note which nothing refers to
+            $notes = array_filter(
+                iterator_to_array($xpath->query('ancestor::li[@id]', $link)),
+                fn ($item) => preg_match(ImportField::NOTE_ID, $item->getAttribute('id'))
+            );
+            if (isset($targets[$id]) || $notes) {
+                $this->removeLink($link);
+                $this->removedLinks++;
+            }
+        }
     }
 
     /**
@@ -1064,32 +1314,38 @@ class ImportField extends UploadField
      */
     private function removePlainAnchors(DOMXPath $xpath): void
     {
-        $anchors = $xpath->query('//a[not(@href) and not(string(@id)) and not(string(@name))]');
-        foreach (iterator_to_array($anchors) as $anchor) {
-            while ($anchor->firstChild) {
-                $anchor->parentNode->insertBefore($anchor->firstChild, $anchor);
-            }
-            $anchor->parentNode->removeChild($anchor);
+        foreach (iterator_to_array($xpath->query('//a[not(@href)]')) as $anchor) {
+            $this->removeLink($anchor);
         }
     }
 
     /**
-     * Move anchors which links lead to into the next paragraph or heading, as what they're in is going to be removed.
+     * Take the address off a link. All that's kept is its text, unless other links can lead to it.
+     */
+    private function removeLink(DOMElement $link): void
+    {
+        $link->removeAttribute('href');
+        if ($link->getAttribute('id') !== '' || $link->getAttribute('name') !== '') {
+            return;
+        }
+        while ($link->firstChild) {
+            $link->parentNode->insertBefore($link->firstChild, $link);
+        }
+        $link->parentNode->removeChild($link);
+    }
+
+    /**
+     * Move anchors which links lead to to the start of another element, as what they're in is going to be removed.
      *
      * @param DOMElement[] $targets
      * @return bool False if there's nothing to move them to.
      */
-    private function moveLinkTargets(DOMXPath $xpath, array $targets, DOMElement $from): bool
+    private function moveLinkTargets(array $targets, ?DOMElement $to): bool
     {
-        $next = $xpath->query('following::*[self::p or self::h1 or self::h2 or self::h3 or self::h4 or self::h5'
-            . ' or self::h6 or self::li or self::td or self::th][1]', $from)->item(0);
-        if (!$next) {
-            return false;
-        }
         foreach (array_reverse($targets) as $target) {
-            $next->insertBefore($target, $next->firstChild);
+            $to?->insertBefore($target, $to->firstChild);
         }
-        return true;
+        return $to !== null;
     }
 
     /**
