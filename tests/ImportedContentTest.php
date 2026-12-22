@@ -195,6 +195,58 @@ class ImportedContentTest extends SapphireTest
         $this->assertEquals($rules, HTMLEditorConfig::get_active()->getElementRuleSet());
     }
 
+    #[DataProvider('provideEditor')]
+    public function testStrikethroughAndCaptionsAreKept(string $editor)
+    {
+        $this->useEditor($editor);
+        $rules = HTMLEditorConfig::get_active()->getElementRuleSet();
+        $this->createImageFile('chart.png');
+        $page = $this->import(
+            '<p>Was <s>ten <em>and</em></s>, <strike>twenty</strike> or <del>thirty</del>.</p>'
+            . '<figure id="doc-figure"><img src="chart.png" alt="A chart" />'
+            . '<figcaption id="doc-caption">Figure 1: <em>Applications</em></figcaption></figure>'
+            . '<figure><figcaption><p>Above</p></figcaption><img src="chart.png" alt="B" /></figure>'
+        );
+        $line = $editor === 'cms' ? '<span style="text-decoration: line-through;">%s</span>' : '<s>%s</s>';
+        $contents = [$page->Content];
+        if ($editor === 'cms') {
+            $contents[] = $this->saveInEditor($page->Content);
+        }
+        foreach ($contents as $content) {
+            foreach (['ten <em>and</em>', 'twenty', 'thirty'] as $text) {
+                $this->assertStringContainsString(sprintf($line, $text), $content);
+            }
+            $this->assertStringNotContainsString('<fig', $content);
+            $this->assertMatchesRegularExpression(
+                '#<p id="doc-figure">\s*\[image [^\]]*alt="A chart"[^\]]*\]\s*</p>\s*'
+                    . '<p id="doc-caption">Figure 1:\s+<em>Applications</em></p>\s*'
+                    . '<p>Above</p>\s*<p>\s*\[image [^\]]*\]\s*</p>#',
+                $content
+            );
+        }
+        $this->assertEquals($rules, HTMLEditorConfig::get_active()->getElementRuleSet());
+    }
+
+    public function testElementsTheEditorAllowsAreLeftAlone()
+    {
+        $config = new TextAreaConfig();
+        $config->setElementRulesFromArray(array_fill_keys(
+            ['p', 'ol', 'li', 's', 'figure', 'figcaption', 'img'],
+            ['attributes' => array_fill_keys(['start', 'type', 'style', 'src', 'alt'], true)]
+        ));
+        HTMLEditorConfig::set_config('content-test', $config);
+        HTMLEditorConfig::set_active_identifier('content-test');
+        $this->createImageFile('chart.png');
+        $content = $this->import(
+            '<p><s>Old</s></p><ol start="4" type="a"><li>Four</li></ol>'
+            . '<figure><img src="chart.png" alt="A" /><figcaption>Caption</figcaption></figure>'
+        )->Content;
+
+        $this->assertStringContainsString('<s>Old</s>', $content);
+        $this->assertMatchesRegularExpression('#<ol start="4" type="a">\s*<li>Four</li>#', $content);
+        $this->assertMatchesRegularExpression('#<figure>\s*\[image .*\]\s*<figcaption>Caption</figcaption>#', $content);
+    }
+
     public static function provideShortcodeText(): array
     {
         $cases = [

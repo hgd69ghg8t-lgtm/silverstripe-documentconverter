@@ -782,6 +782,8 @@ class ImportField extends UploadField
             'self::h6',
         ];
         $this->keepListNumbering($xpath, $config->getElementRuleSet());
+        $this->keepStrikethrough($xpath, $config->getElementRuleSet());
+        $this->keepCaptions($xpath, $config->getElementRuleSet());
 
         // Remove a bunch of unwanted elements
         $clean = [
@@ -916,6 +918,14 @@ class ImportField extends UploadField
         foreach ($editorRules->getElementSubstitutionRules() as $from => $to) {
             $ruleSet->addElementSubstitutionRule($from, $to);
         }
+        // See keepStrikethrough() and keepCaptions()
+        foreach (['s', 'strike', 'del', 'figure', 'figcaption'] as $name) {
+            if (!$ruleSet->getRuleForElement($name)) {
+                $rule = new HTMLEditorElementRule($name);
+                $rule->addAttributeRule(new HTMLEditorAttributeRule('id'));
+                $ruleSet->addElementRule($rule);
+            }
+        }
         return (new TextAreaConfig())->setElementRuleSet($ruleSet);
     }
 
@@ -956,6 +966,97 @@ class ImportField extends UploadField
                 $list->setAttribute('style', 'list-style-type: ' . $style . ';');
             }
         }
+    }
+
+    /**
+     * Keep text which has a line through it.
+     *
+     * TinyMCE changes "strike" to "s" when it loads a page. Unless its rules allow that element, which they don't by
+     * default, the line is gone when the page is saved. It leaves a style alone, so that's used if there's no "s".
+     */
+    private function keepStrikethrough(DOMXPath $xpath, HTMLEditorRuleSet $rules): void
+    {
+        foreach (iterator_to_array($xpath->query('//s | //strike | //del')) as $text) {
+            if ($rules->getRuleForElement('s')) {
+                $name = 's';
+            } elseif ($this->isAttributeAllowed($rules, 'span', 'style')) {
+                $name = 'span';
+            } else {
+                $name = $rules->getRuleForElement('strike') ? 'strike' : null;
+            }
+            // Deleted text is something of its own, if the editor knows about it
+            if ($text->tagName === $name || ($text->tagName === 'del' && $rules->getRuleForElement('del'))) {
+                continue;
+            }
+            $replacement = $name
+                ? $text->ownerDocument->createElement($name)
+                : $text->ownerDocument->createDocumentFragment();
+            if ($name === 'span') {
+                $replacement->setAttribute('style', 'text-decoration: line-through;');
+            }
+            while ($text->firstChild) {
+                $replacement->appendChild($text->firstChild);
+            }
+            // An empty fragment can't replace anything
+            $replacement->firstChild ? $text->replaceWith($replacement) : $text->remove();
+        }
+    }
+
+    /**
+     * Turn pictures with a caption into a paragraph for each, unless the editor allows figures.
+     */
+    private function keepCaptions(DOMXPath $xpath, HTMLEditorRuleSet $rules): void
+    {
+        if ($rules->getRuleForElement('figure') && $rules->getRuleForElement('figcaption')) {
+            return;
+        }
+        foreach (iterator_to_array($xpath->query('//figcaption')) as $caption) {
+            $this->replaceWithParagraphs($caption);
+        }
+        // The innermost ones first
+        foreach (array_reverse(iterator_to_array($xpath->query('//figure'))) as $figure) {
+            $this->replaceWithParagraphs($figure);
+        }
+    }
+
+    /**
+     * Replace an element with what's in it. Text and pictures which aren't in a paragraph or another block are put
+     * into a paragraph. Links to the element lead to the first of the blocks.
+     */
+    private function replaceWithParagraphs(DOMElement $element): void
+    {
+        $blocks = ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'dl', 'table', 'blockquote', 'pre', 'hr', 'div',
+            'figure', 'figcaption', 'address'];
+        $first = null;
+        $paragraph = null;
+        foreach (iterator_to_array($element->childNodes) as $node) {
+            if ($node instanceof DOMElement && in_array($node->tagName, $blocks)) {
+                $paragraph = null;
+                $element->parentNode->insertBefore($node, $element);
+                $first ??= $node;
+                continue;
+            }
+            if (!$paragraph) {
+                if (trim($node->textContent) === '' && !$node instanceof DOMElement) {
+                    continue;
+                }
+                $paragraph = $element->ownerDocument->createElement('p');
+                $element->parentNode->insertBefore($paragraph, $element);
+                $first ??= $paragraph;
+            }
+            $paragraph->appendChild($node);
+        }
+        $id = $element->getAttribute('id');
+        if ($first && $id !== '') {
+            if ($first->getAttribute('id') === '') {
+                $first->setAttribute('id', $id);
+            } elseif (preg_match('/^(p|h[1-6])$/', $first->tagName)) {
+                $target = $element->ownerDocument->createElement('a');
+                $target->setAttribute('id', $id);
+                $first->insertBefore($target, $first->firstChild);
+            }
+        }
+        $element->remove();
     }
 
     /**
