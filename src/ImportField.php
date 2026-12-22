@@ -2,7 +2,6 @@
 
 namespace SilverStripe\DocumentConverter;
 
-use DOMAttr;
 use DOMDocument;
 use DOMElement;
 use DOMXPath;
@@ -25,9 +24,12 @@ use SilverStripe\Forms\HTMLEditor\HTMLEditorSanitiser;
 use SilverStripe\Forms\HTMLEditor\TextAreaConfig;
 use SilverStripe\Versioned\Versioned;
 use SilverStripe\Model\List\SS_List;
+use SilverStripe\ORM\DB;
 use SilverStripe\ORM\DataObject;
 use SilverStripe\ORM\DataObjectInterface;
 use SilverStripe\View\Parsers\HTMLValue;
+use SilverStripe\View\Parsers\ShortcodeParser;
+use Throwable;
 use Tidy;
 
 /**
@@ -88,7 +90,7 @@ class ImportField extends UploadField
      * @config
      */
     private static array $fallback_valid_elements = [
-        'p' => [],
+        'p' => ['id'],
         'br' => [],
         'h1' => ['id'],
         'h2' => ['id'],
@@ -104,26 +106,26 @@ class ImportField extends UploadField
         's' => [],
         'sub' => [],
         'sup' => [],
-        'blockquote' => [],
+        'blockquote' => ['id'],
         'pre' => [],
         'code' => [],
         'hr' => [],
         'ul' => [],
         'ol' => ['start', 'type'],
-        'li' => [],
+        'li' => ['id'],
         'dl' => [],
         'dt' => [],
         'dd' => [],
         'a' => ['href', 'title', 'id', 'name'],
         'img' => ['src', 'alt', 'title', 'width', 'height'],
-        'table' => [],
+        'table' => ['id'],
         'caption' => [],
         'thead' => [],
         'tbody' => [],
         'tfoot' => [],
         'tr' => [],
-        'th' => ['colspan', 'rowspan', 'scope'],
-        'td' => ['colspan', 'rowspan'],
+        'th' => ['colspan', 'rowspan', 'scope', 'id'],
+        'td' => ['colspan', 'rowspan', 'id'],
     ];
 
     /**
@@ -135,6 +137,25 @@ class ImportField extends UploadField
      * IDs of the child pages which have been written by the current import.
      */
     private array $writtenChildIDs = [];
+
+    /**
+     * Files which have been stored by the current import. They're removed again if it fails.
+     *
+     * @var File[]
+     */
+    private array $storedFiles = [];
+
+    /**
+     * The file of the document which the current import discarded: its "Filename", "Hash" and "Visibility", and
+     * the "Path" of a copy of it.
+     */
+    private ?array $discardedAsset = null;
+
+    /**
+     * The shortcodes which the current import has made, keyed by the text that stands in for each of them until the
+     * content is written. That tells them apart from text in the document which looks like a shortcode.
+     */
+    private array $shortcodes = [];
 
     public function __construct($name, $title = null, ?SS_List $items = null)
     {
@@ -262,42 +283,64 @@ class ImportField extends UploadField
         $publishPages = $request->postVar('PublishPages') && $this->form->getRecord()->canPublish();
         $includeTOC = (bool)$request->postVar('IncludeTOC');
 
-        // Process the document and write the page.
+        // Process the document and write the page. Either all of it happens or none of it: pages which were
+        // written or archived before something failed are put back, and files which were stored are removed.
+        $this->storedFiles = [];
+        $this->discardedAsset = null;
+        $this->shortcodes = [];
         try {
-            $importResult = $this->importFromPOST($tmpfile, $splitHeader, $publishPages, $chosenFolderID);
-            if (is_array($importResult) && isset($importResult['error'])) {
-                return $this->errorResponse($importResult['error']);
-            }
-
-            // The document is only kept once it has been imported, so that failed imports don't leave files behind.
-            $page = $this->form->getRecord();
-            $this->discardPreviousDocument($publishPages);
-            $preservedDocument = null;
-            $changed = false;
-            if ($keepSource) {
-                $preservedDocument = $this->preserveSourceDocument($tmpfile, $chosenFolderID);
-                if (!$preservedDocument) {
-                    $errors = $upload->getErrors();
-                    $upload->clearErrors();
-                    return $this->errorResponse(implode(' ', $errors));
+            DB::get_conn()->withTransaction(function () use (
+                $tmpfile,
+                $splitHeader,
+                $keepSource,
+                $chosenFolderID,
+                $publishPages,
+                $includeTOC,
+                $upload
+            ) {
+                $importResult = $this->importFromPOST($tmpfile, $splitHeader, $publishPages, $chosenFolderID);
+                if (is_array($importResult) && isset($importResult['error'])) {
+                    // Thrown rather than returned, so that anything which was written is undone
+                    throw new ValidationException($importResult['error']);
                 }
-                $changed = true;
-            } elseif ($page->ImportedFromFileID) {
-                // The page no longer has the content of the document which was kept by an earlier import
-                $page->ImportedFromFileID = 0;
-                $page->write();
-                $changed = true;
-            }
 
-            if ($includeTOC) {
-                $this->writeTOC($publishPages, $preservedDocument);
-            } elseif ($changed && $publishPages) {
-                // The page has changed since it was published by the import
-                $page->publishRecursive();
-            }
+                // The document is only kept once it has been imported, so that failed imports don't leave files
+                // behind.
+                $page = $this->form->getRecord();
+                $this->discardPreviousDocument($publishPages);
+                $preservedDocument = null;
+                $changed = false;
+                if ($keepSource) {
+                    $preservedDocument = $this->preserveSourceDocument($tmpfile, $chosenFolderID);
+                    if (!$preservedDocument) {
+                        $errors = $upload->getErrors();
+                        $upload->clearErrors();
+                        throw new ValidationException(implode(' ', $errors));
+                    }
+                    $changed = true;
+                } elseif ($page->ImportedFromFileID) {
+                    // The page no longer has the content of the document which was kept by an earlier import
+                    $page->ImportedFromFileID = 0;
+                    $page->write();
+                    $changed = true;
+                }
+
+                if ($includeTOC) {
+                    $this->writeTOC($publishPages, $preservedDocument);
+                } elseif ($changed && $publishPages) {
+                    // The page has changed since it was published by the import
+                    $page->publishRecursive();
+                }
+            });
         } catch (ValidationException $e) {
+            $this->undoFileChanges();
             return $this->errorResponse($e->getMessage());
+        } catch (Throwable $e) {
+            $this->undoFileChanges();
+            throw $e;
         }
+        $this->storedFiles = [];
+        $this->removeDiscardedCopy();
 
         // Don't include an "error" key here, UploadField treats its presence as a failed upload.
         return $this->jsonResponse([[
@@ -305,6 +348,43 @@ class ImportField extends UploadField
             'size' => $tmpfile['size'] ?? null,
             'type' => $tmpfile['type'] ?? null,
         ]]);
+    }
+
+    /**
+     * Put the stored files back the way they were before an import that failed. The database changes of the
+     * import have already been undone, which the file store isn't part of.
+     */
+    private function undoFileChanges(): void
+    {
+        // The records of the files which the import stored are gone
+        foreach ($this->storedFiles as $file) {
+            $file->deleteFile();
+        }
+        $this->storedFiles = [];
+
+        // The record of the document which the import discarded is back, so put its file back as well
+        $asset = $this->discardedAsset;
+        if ($asset) {
+            Injector::inst()->get(AssetStore::class)->setFromLocalFile(
+                $asset['Path'],
+                $asset['Filename'],
+                $asset['Hash'],
+                null,
+                ['conflict' => AssetStore::CONFLICT_OVERWRITE, 'visibility' => $asset['Visibility']]
+            );
+        }
+        $this->removeDiscardedCopy();
+    }
+
+    /**
+     * Remove the copy which was made of the document that the import discarded.
+     */
+    private function removeDiscardedCopy(): void
+    {
+        if ($this->discardedAsset && is_file($this->discardedAsset['Path'])) {
+            unlink($this->discardedAsset['Path']);
+        }
+        $this->discardedAsset = null;
     }
 
     /**
@@ -342,6 +422,24 @@ class ImportField extends UploadField
             }
         }
 
+        // If the rest of the import fails, the record of the document comes back with the other database changes.
+        // Its file wouldn't, so a copy is kept until the import has happened - see undoFileChanges().
+        $stream = $document->getStream();
+        $path = tempnam(TEMP_PATH, 'documentconverter');
+        if (is_resource($stream) && $path && file_put_contents($path, $stream) !== false) {
+            $this->discardedAsset = [
+                'Path' => $path,
+                'Filename' => $document->getFilename(),
+                'Hash' => $document->getHash(),
+                'Visibility' => $document->getVisibility(),
+            ];
+        } elseif ($path) {
+            unlink($path);
+        }
+        if (is_resource($stream)) {
+            fclose($stream);
+        }
+
         $document->doArchive();
     }
 
@@ -374,6 +472,8 @@ class ImportField extends UploadField
             return null;
         }
 
+        $this->storedFiles[] = $file;
+
         $page = $this->form->getRecord();
         $page->ImportedFromFileID = $file->ID;
         $page->write();
@@ -399,26 +499,24 @@ class ImportField extends UploadField
                 foreach ($children as $child) {
                     // Link with a shortcode, so the link keeps working if the page is moved or renamed
                     $content .= '<li><a href="[sitetree_link,id=' . $child->ID . ']">' .
-                        Convert::raw2xml($child->Title) . '</a></li>';
+                        $this->disarmShortcodes(Convert::raw2xml($child->Title)) . '</a></li>';
                 }
                 $page->Content = $content . '</ul>';
             } else {
                 $htmlValue = Injector::inst()->create(HTMLValue::class, $page->Content);
                 $node = $htmlValue->getBody()?->firstChild;
-                $h1 = $h2 = 1;
+                $counts = ['h1' => 0, 'h2' => 0];
                 while ($node) {
-                    if ($node instanceof DOMElement && $node->tagName == 'h1') {
-                        $content .= '<li><a href="#h1.' . $h1 . '">' .
+                    if ($node instanceof DOMElement && isset($counts[$node->tagName])) {
+                        $number = ++$counts[$node->tagName];
+                        // Links in the content may already lead to the heading by the id it has
+                        if ($node->getAttribute('id') === '') {
+                            $node->setAttribute('id', $node->tagName . '.' . $number);
+                        }
+                        $content .= ($node->tagName === 'h2' ? '<li class="menu-h2">' : '<li>') .
+                            '<a href="#' . Convert::raw2att($node->getAttribute('id')) . '">' .
                             Convert::raw2xml($this->getHeadingText($node)) .
                             '</a></li>';
-                        $node->setAttributeNode(new DOMAttr("id", "h1.".$h1));
-                        $h1++;
-                    } elseif ($node instanceof DOMElement && $node->tagName == 'h2') {
-                        $content .= '<li class="menu-h2"><a href="#h2.' . $h2 . '">' .
-                            Convert::raw2xml($this->getHeadingText($node)) .
-                            '</a></li>';
-                        $node->setAttributeNode(new DOMAttr("id", "h2.".$h2));
-                        $h2++;
                     }
                     $node = $node->nextSibling;
                 }
@@ -449,7 +547,38 @@ class ImportField extends UploadField
      */
     private function getHeadingText(DOMElement $heading): string
     {
-        return trim(preg_replace(['/\[image [^\]]*\]/u', '/\s+/u'], ' ', $heading->textContent));
+        $text = str_replace(array_keys($this->shortcodes), ' ', $heading->textContent);
+        return trim(preg_replace(['/\[image [^\]]*\]/u', '/\s+/u'], ' ', $text));
+    }
+
+    /**
+     * Get what's stored as the content of a page. The only shortcodes in it are those which the import has made.
+     */
+    private function getPageContent(DOMDocument $doc, DOMElement $body): string
+    {
+        return strtr($this->disarmShortcodes($this->getBodyText($doc, $body)), $this->shortcodes);
+    }
+
+    /**
+     * Make sure that text from a document which looks like a shortcode stays text, as it could otherwise have the
+     * website request an address, or show a file, which someone else chose.
+     *
+     * An invisible character (a word joiner) goes between the bracket and the name. Doubling the brackets is the
+     * usual way to escape a shortcode, but opening a page in the CMS takes that away from pictures and embedded media.
+     *
+     * @param string $html All of the HTML, as a shortcode can be made up of several pieces of text.
+     */
+    private function disarmShortcodes(string $html): string
+    {
+        $names = ShortcodeParser::get_active()->getRegisteredShortcodes()
+            + ShortcodeParser::get('default')->getRegisteredShortcodes()
+            // What the CMS uses on the content of a page which is opened
+            + ShortcodeParser::get('regenerator')->getRegisteredShortcodes();
+        if (!$names) {
+            return $html;
+        }
+        $names = implode('|', array_map(fn ($name) => preg_quote((string)$name, '~'), array_keys($names)));
+        return preg_replace("~\\[(?=/?(?:$names)(?!\\w))~", "[\u{2060}", $html);
     }
 
     protected function getBodyText($doc, $node)
@@ -503,7 +632,7 @@ class ImportField extends UploadField
             if ($sort) {
                 $page->Sort = $sort;
             }
-            $page->Content = $this->getBodyText($subdoc, $subnode);
+            $page->Content = $this->getPageContent($subdoc, $subnode);
             $page->write();
             $this->writtenChildIDs[] = $page->ID;
             if ($publishPages) {
@@ -511,7 +640,7 @@ class ImportField extends UploadField
             }
         } else {
             // Write to the master page.
-            $record->Content = $this->getBodyText($subdoc, $subnode);
+            $record->Content = $this->getPageContent($subdoc, $subnode);
             $record->write();
 
             if ($publishPages) {
@@ -584,6 +713,7 @@ class ImportField extends UploadField
         } finally {
             $importer->cleanup();
         }
+        $this->removePlainAnchors($xpath);
 
         $remove_rules = [
             // Change any headers that contain font tags (other than font face tags) into p elements
@@ -645,8 +775,6 @@ class ImportField extends UploadField
             '//p[not(descendant-or-self::text() | descendant-or-self::img)]',
             // Empty headers
             '//*[' . implode(' | ', $headingXPath) . '][not(descendant-or-self::text() | descendant-or-self::img)]',
-            // Anchors
-            '//a[not(@href)]',
         ];
 
         foreach ($clean as $query) {
@@ -660,6 +788,11 @@ class ImportField extends UploadField
             // Then remove them all
             foreach ($nodes as $node) {
                 if ($node->parentNode) {
+                    $targets = iterator_to_array($xpath->query('.//a[@id or @name]', $node));
+                    if ($targets && !$this->moveLinkTargets($xpath, $targets, $node)) {
+                        // There's nowhere else for links to lead to
+                        continue;
+                    }
                     $node->parentNode->removeChild($node);
                 }
             }
@@ -746,8 +879,41 @@ class ImportField extends UploadField
     }
 
     /**
+     * Remove anchors which don't lead anywhere, and which no link can lead to. What's in them is kept.
+     */
+    private function removePlainAnchors(DOMXPath $xpath): void
+    {
+        $anchors = $xpath->query('//a[not(@href) and not(string(@id)) and not(string(@name))]');
+        foreach (iterator_to_array($anchors) as $anchor) {
+            while ($anchor->firstChild) {
+                $anchor->parentNode->insertBefore($anchor->firstChild, $anchor);
+            }
+            $anchor->parentNode->removeChild($anchor);
+        }
+    }
+
+    /**
+     * Move anchors which links lead to into the next paragraph or heading, as what they're in is going to be removed.
+     *
+     * @param DOMElement[] $targets
+     * @return bool False if there's nothing to move them to.
+     */
+    private function moveLinkTargets(DOMXPath $xpath, array $targets, DOMElement $from): bool
+    {
+        $next = $xpath->query('following::*[self::p or self::h1 or self::h2 or self::h3 or self::h4 or self::h5'
+            . ' or self::h6 or self::li or self::td or self::th][1]', $from)->item(0);
+        if (!$next) {
+            return false;
+        }
+        foreach (array_reverse($targets) as $target) {
+            $next->insertBefore($target, $next->firstChild);
+        }
+        return true;
+    }
+
+    /**
      * Store the images extracted alongside the document as Image records, and replace the
-     * matching img elements with image shortcodes.
+     * matching img elements with what stands in for their image shortcodes, see $shortcodes.
      */
     private function importImages(DOMDocument $doc, DOMXPath $xpath, ?string $outputDir, int $chosenFolderID): void
     {
@@ -793,6 +959,7 @@ class ImportField extends UploadField
                     ['conflict' => AssetStore::CONFLICT_RENAME]
                 );
                 $image->write();
+                $this->storedFiles[] = $image;
             }
 
             $shortcode = sprintf('[image src="%s" id="%d"', $image->getURL(), $image->ID);
@@ -803,7 +970,10 @@ class ImportField extends UploadField
                     $shortcode .= sprintf(' %s="%s"', $name, $value);
                 }
             }
-            $img->parentNode->replaceChild($doc->createTextNode($shortcode . ']'), $img);
+            // Can't be guessed, so a document can't contain it
+            $placeholder = 'picture' . bin2hex(random_bytes(16)) . 'x';
+            $this->shortcodes[$placeholder] = $shortcode . ']';
+            $img->parentNode->replaceChild($doc->createTextNode($placeholder), $img);
         }
     }
 }

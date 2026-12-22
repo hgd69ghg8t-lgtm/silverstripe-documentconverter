@@ -1,0 +1,940 @@
+<?php
+
+namespace SilverStripe\DocumentConverter;
+
+use DOMAttr;
+use DOMDocument;
+use DOMElement;
+use DOMXPath;
+use Page;
+use SilverStripe\AssetAdmin\Forms\UploadField;
+use SilverStripe\Assets\File;
+use SilverStripe\Assets\Folder;
+use SilverStripe\Assets\Image;
+use SilverStripe\Assets\Storage\AssetStore;
+use SilverStripe\Core\Convert;
+use SilverStripe\Core\Injector\Injector;
+use SilverStripe\Core\Validation\ValidationException;
+use SilverStripe\Control\HTTPRequest;
+use SilverStripe\Control\HTTPResponse;
+use SilverStripe\Forms\HTMLEditor\HTMLEditorAttributeRule;
+use SilverStripe\Forms\HTMLEditor\HTMLEditorConfig;
+use SilverStripe\Forms\HTMLEditor\HTMLEditorElementRule;
+use SilverStripe\Forms\HTMLEditor\HTMLEditorRuleSet;
+use SilverStripe\Forms\HTMLEditor\HTMLEditorSanitiser;
+use SilverStripe\Forms\HTMLEditor\TextAreaConfig;
+use SilverStripe\Versioned\Versioned;
+use SilverStripe\Model\List\SS_List;
+use SilverStripe\ORM\DB;
+use SilverStripe\ORM\DataObject;
+use SilverStripe\ORM\DataObjectInterface;
+use SilverStripe\View\Parsers\HTMLValue;
+use Throwable;
+use Tidy;
+
+/**
+ * DocumentImporterField is built on top of UploadField to access a document
+ * conversion capabilities. The original field is stripped down to allow only
+ * uploads from the user's computer, and triggers the conversion when the upload
+ * is completed.
+ *
+ * The file upload has additional parameters injected. They are set by the user
+ * through the fields provided on the DocumentImportField:
+ *
+ * * SplitHeader: if enabled, scans the document looking for H1 or H2 headers and
+ *   puts each subsection into separate page. The first part of the document until
+ *   the first header occurence is added to the current page.
+ * * KeepSource: prevents the removal of the uploaded document, and stores its ID
+ *   in the has_one relationship on the parent page (see the
+ *   DocumentImportField::__construct for how to configure the name of this has_one)
+ * * ChosenFolderID: directory to be used for storing the original document and the
+ *   image files that come along with the document.
+ * * PublishPages: whether the current and the chapter pages should be published.
+ * * IncludeTOC: builds a table of contents and puts it into the parent page. This
+ *   could potentially replace the document content from before the first heading.
+ *   Also, if the KeepSource is enabled, it will inject the document link into this
+ *   page.
+ *
+ *  Caveat: there is some coupling between the above parameters.
+ */
+class ImportField extends UploadField
+{
+
+    private static $allowed_actions = ['upload'];
+
+    private static $importer_class = ServiceConnector::class;
+
+    /**
+     * File extensions which can be imported. Set an extension to false to disallow it.
+     * Extensions also need to be in SilverStripe\Assets\File.allowed_extensions to keep the original document.
+     *
+     * @config
+     */
+    private static array $allowed_extensions = [
+        'doc' => true,
+        'docx' => true,
+    ];
+
+    /**
+     * Ask the user to confirm an import before it starts, as it replaces the page's content and subpages.
+     *
+     * @config
+     */
+    private static bool $confirm_import = true;
+
+    /**
+     * Elements and attributes to keep when the HTML editor doesn't say which ones it allows, which is the case
+     * when there's no WYSIWYG editor module installed. Otherwise the editor's own rules are used.
+     * Set an element to false to disallow it.
+     *
+     * @config
+     */
+    private static array $fallback_valid_elements = [
+        'p' => ['id'],
+        'br' => [],
+        'h1' => ['id'],
+        'h2' => ['id'],
+        'h3' => ['id'],
+        'h4' => ['id'],
+        'h5' => ['id'],
+        'h6' => ['id'],
+        'strong' => [],
+        'b' => [],
+        'em' => [],
+        'i' => [],
+        'u' => [],
+        's' => [],
+        'sub' => [],
+        'sup' => [],
+        'blockquote' => ['id'],
+        'pre' => [],
+        'code' => [],
+        'hr' => [],
+        'ul' => [],
+        'ol' => ['start', 'type'],
+        'li' => ['id'],
+        'dl' => [],
+        'dt' => [],
+        'dd' => [],
+        'a' => ['href', 'title', 'id', 'name'],
+        'img' => ['src', 'alt', 'title', 'width', 'height'],
+        'table' => ['id'],
+        'caption' => [],
+        'thead' => [],
+        'tbody' => [],
+        'tfoot' => [],
+        'tr' => [],
+        'th' => ['colspan', 'rowspan', 'scope', 'id'],
+        'td' => ['colspan', 'rowspan', 'id'],
+    ];
+
+    /**
+     * Child pages which existed before the import and haven't been reused by it, keyed by ID.
+     */
+    private array $unusedChildren = [];
+
+    /**
+     * IDs of the child pages which have been written by the current import.
+     */
+    private array $writtenChildIDs = [];
+
+    /**
+     * Files which have been stored by the current import. They're removed again if it fails.
+     *
+     * @var File[]
+     */
+    private array $storedFiles = [];
+
+    /**
+     * The file of the document which the current import discarded: its "Filename", "Hash" and "Visibility", and
+     * the "Path" of a copy of it.
+     */
+    private ?array $discardedAsset = null;
+
+    public function __construct($name, $title = null, ?SS_List $items = null)
+    {
+        parent::__construct($name, $title, $items);
+        // Documents are imported as they're uploaded. Choosing a file from the CMS wouldn't import anything.
+        $this->setAttachEnabled(false);
+        // Nothing in this field is saved with the page, so uploads shouldn't mark the page as having changes
+        $this->addExtraClass('no-change-track');
+        $this->setAllowedExtensions(array_keys(array_filter(static::config()->get('allowed_extensions'))));
+    }
+
+    /**
+     * This field only receives documents to import. It doesn't show the document which was kept for the page,
+     * as the field would then be full, and another document couldn't be imported.
+     */
+    public function setValue($value, $record = null)
+    {
+        return $this;
+    }
+
+    /**
+     * The import sets which document the page was imported from, so there's nothing to save with the page.
+     */
+    public function saveInto(DataObjectInterface $record)
+    {
+    }
+
+    public function getAttributes()
+    {
+        $attributes = parent::getAttributes();
+        $messages = $this->getConfirmationMessages();
+        if ($messages) {
+            $attributes['data-document-import-confirm'] = json_encode($messages);
+        }
+        return $attributes;
+    }
+
+    /**
+     * Get the parts of the message which asks the user to confirm an import. Which of them are shown depends
+     * on the import options, so they're put together in the browser.
+     *
+     * @return array Empty if imports don't need to be confirmed.
+     */
+    public function getConfirmationMessages(): array
+    {
+        if (!static::config()->get('confirm_import')) {
+            return [];
+        }
+
+        $messages = [
+            'title' => _t(__CLASS__ . '.CONFIRM_TITLE', 'Import this document?'),
+            'content' => _t(__CLASS__ . '.CONFIRM_CONTENT', 'It will replace the content of this page.'),
+            'publish' => _t(__CLASS__ . '.CONFIRM_PUBLISH', 'The changes will be published straight away.'),
+        ];
+
+        $page = $this->form ? $this->form->getRecord() : null;
+        $count = $page instanceof DataObject && $page->isInDB() && $page->hasMethod('AllChildren')
+            ? $page->AllChildren()->count()
+            : 0;
+        if ($count) {
+            $messages['subpages'] = _t(
+                __CLASS__ . '.CONFIRM_SUBPAGES',
+                'Its subpage will be archived.|Its {count} subpages will be archived.',
+                ['count' => $count]
+            );
+            $messages['subpagesSplit'] = _t(
+                __CLASS__ . '.CONFIRM_SUBPAGES_SPLIT',
+                'Its subpage will be archived, unless the document has a section with the same title.|'
+                    . 'Its {count} subpages will be archived, apart from those with the same title as a section '
+                    . 'of the document.',
+                ['count' => $count]
+            );
+        }
+        return $messages;
+    }
+
+    /**
+     * Process the document immediately upon upload.
+     */
+    public function upload(HTTPRequest $request)
+    {
+        if ($this->isDisabled() || $this->isReadonly()) {
+            return $this->httpError(403);
+        }
+
+        // Protect against CSRF on destructive action
+        $token = $this->getForm()->getSecurityToken();
+        if (!$token->checkRequest($request)) {
+            return $this->httpError(400);
+        }
+
+        $tmpfile = $request->postVar('Upload');
+
+        // Check if the file has been uploaded into the temporary storage.
+        if (!is_array($tmpfile) || empty($tmpfile['name']) || !is_string($tmpfile['name'])) {
+            return $this->errorResponse(_t(
+                'SilverStripe\\AssetAdmin\\Forms\\UploadField.FIELDNOTSET',
+                'File information not found'
+            ));
+        }
+
+        // The details of the upload come from the request, so make sure it really is a file which has just been
+        // uploaded. Otherwise it could be the path of any other file on the server.
+        $upload = $this->getUpload();
+        $upload->clearErrors();
+        $tmpName = $tmpfile['tmp_name'] ?? '';
+        // There's no temporary file when PHP has rejected the upload, which the validator gives the reason for.
+        $isValid = is_string($tmpName)
+            && ($tmpName === '' || is_file($tmpName))
+            && $upload->validate($tmpfile)
+            && $tmpName !== '';
+        if (!$isValid) {
+            $errors = $upload->getErrors();
+            $upload->clearErrors();
+            return $this->errorResponse(implode(' ', $errors) ?: _t(
+                'SilverStripe\\AssetAdmin\\Forms\\UploadField.FIELDNOTSET',
+                'File information not found'
+            ));
+        }
+
+        // Get options for this import.
+        $splitHeader = (int)$request->postVar('SplitHeader');
+        $keepSource = (bool)$request->postVar('KeepSource');
+        $chosenFolderID = (int)$request->postVar('ChosenFolderID');
+        $publishPages = $request->postVar('PublishPages') && $this->form->getRecord()->canPublish();
+        $includeTOC = (bool)$request->postVar('IncludeTOC');
+
+        // Process the document and write the page. Either all of it happens or none of it: pages which were
+        // written or archived before something failed are put back, and files which were stored are removed.
+        $this->storedFiles = [];
+        $this->discardedAsset = null;
+        try {
+            DB::get_conn()->withTransaction(function () use (
+                $tmpfile,
+                $splitHeader,
+                $keepSource,
+                $chosenFolderID,
+                $publishPages,
+                $includeTOC,
+                $upload
+            ) {
+                $importResult = $this->importFromPOST($tmpfile, $splitHeader, $publishPages, $chosenFolderID);
+                if (is_array($importResult) && isset($importResult['error'])) {
+                    // Thrown rather than returned, so that anything which was written is undone
+                    throw new ValidationException($importResult['error']);
+                }
+
+                // The document is only kept once it has been imported, so that failed imports don't leave files
+                // behind.
+                $page = $this->form->getRecord();
+                $this->discardPreviousDocument($publishPages);
+                $preservedDocument = null;
+                $changed = false;
+                if ($keepSource) {
+                    $preservedDocument = $this->preserveSourceDocument($tmpfile, $chosenFolderID);
+                    if (!$preservedDocument) {
+                        $errors = $upload->getErrors();
+                        $upload->clearErrors();
+                        throw new ValidationException(implode(' ', $errors));
+                    }
+                    $changed = true;
+                } elseif ($page->ImportedFromFileID) {
+                    // The page no longer has the content of the document which was kept by an earlier import
+                    $page->ImportedFromFileID = 0;
+                    $page->write();
+                    $changed = true;
+                }
+
+                if ($includeTOC) {
+                    $this->writeTOC($publishPages, $preservedDocument);
+                } elseif ($changed && $publishPages) {
+                    // The page has changed since it was published by the import
+                    $page->publishRecursive();
+                }
+            });
+        } catch (ValidationException $e) {
+            $this->undoFileChanges();
+            return $this->errorResponse($e->getMessage());
+        } catch (Throwable $e) {
+            $this->undoFileChanges();
+            throw $e;
+        }
+        $this->storedFiles = [];
+        $this->removeDiscardedCopy();
+
+        // Don't include an "error" key here, UploadField treats its presence as a failed upload.
+        return $this->jsonResponse([[
+            'name' => $tmpfile['name'],
+            'size' => $tmpfile['size'] ?? null,
+            'type' => $tmpfile['type'] ?? null,
+        ]]);
+    }
+
+    /**
+     * Put the stored files back the way they were before an import that failed. The database changes of the
+     * import have already been undone, which the file store isn't part of.
+     */
+    private function undoFileChanges(): void
+    {
+        // The records of the files which the import stored are gone
+        foreach ($this->storedFiles as $file) {
+            $file->deleteFile();
+        }
+        $this->storedFiles = [];
+
+        // The record of the document which the import discarded is back, so put its file back as well
+        $asset = $this->discardedAsset;
+        if ($asset) {
+            Injector::inst()->get(AssetStore::class)->setFromLocalFile(
+                $asset['Path'],
+                $asset['Filename'],
+                $asset['Hash'],
+                null,
+                ['conflict' => AssetStore::CONFLICT_OVERWRITE, 'visibility' => $asset['Visibility']]
+            );
+        }
+        $this->removeDiscardedCopy();
+    }
+
+    /**
+     * Remove the copy which was made of the document that the import discarded.
+     */
+    private function removeDiscardedCopy(): void
+    {
+        if ($this->discardedAsset && is_file($this->discardedAsset['Path'])) {
+            unlink($this->discardedAsset['Path']);
+        }
+        $this->discardedAsset = null;
+    }
+
+    /**
+     * Archive the document which was kept by the last import of this page, so that a copy isn't left in the CMS
+     * for every import. It's left alone if anything else uses it.
+     *
+     * @param bool $published Whether the import has published the page.
+     */
+    private function discardPreviousDocument(bool $published): void
+    {
+        $page = $this->form->getRecord();
+        $document = $page->ImportedFromFileID ? File::get()->byID($page->ImportedFromFileID) : null;
+        if (!$document || $document instanceof Folder || !$document->canDelete()) {
+            return;
+        }
+
+        // The published version of the page may still link to the document
+        if ($document->isPublished() && !$published) {
+            return;
+        }
+
+        // It's linked to from some content
+        if ($document->BackLinks()->exists()) {
+            return;
+        }
+
+        // Another page was imported from it
+        $class = DataObject::getSchema()->classForField($page::class, 'ImportedFromFileID');
+        foreach ([Versioned::DRAFT, Versioned::LIVE] as $stage) {
+            $others = Versioned::get_by_stage($class, $stage)
+                ->filter('ImportedFromFileID', $document->ID)
+                ->exclude('ID', $page->ID);
+            if ($others->exists()) {
+                return;
+            }
+        }
+
+        // If the rest of the import fails, the record of the document comes back with the other database changes.
+        // Its file wouldn't, so a copy is kept until the import has happened - see undoFileChanges().
+        $stream = $document->getStream();
+        $path = tempnam(TEMP_PATH, 'documentconverter');
+        if (is_resource($stream) && $path && file_put_contents($path, $stream) !== false) {
+            $this->discardedAsset = [
+                'Path' => $path,
+                'Filename' => $document->getFilename(),
+                'Hash' => $document->getHash(),
+                'Visibility' => $document->getVisibility(),
+            ];
+        } elseif ($path) {
+            unlink($path);
+        }
+        if (is_resource($stream)) {
+            fclose($stream);
+        }
+
+        $document->doArchive();
+    }
+
+    /**
+     * Report a failure in the format expected by the UploadField react component.
+     */
+    private function errorResponse(string $message): HTTPResponse
+    {
+        return $this->jsonResponse(['message' => ['type' => 'error', 'value' => $message]], 400);
+    }
+
+    private function jsonResponse(array $data, int $status = 200): HTTPResponse
+    {
+        return HTTPResponse::create(json_encode($data), $status)
+            ->addHeader('Content-Type', 'application/json');
+    }
+
+    /**
+     * Preserves the source file by copying it to a specified folder.
+     *
+     * @param $tmpfile Temporary file data structure.
+     * @param int $chosenFolderID Target folder.
+     * @return File|null Stored file, or null if the file isn't valid.
+     */
+    protected function preserveSourceDocument($tmpfile, $chosenFolderID = null)
+    {
+        $folder = $chosenFolderID ? Folder::get()->byID($chosenFolderID) : null;
+        $file = File::create();
+        if (!$this->getUpload()->loadIntoFile($tmpfile, $file, $folder ? $folder->getFilename() : false)) {
+            return null;
+        }
+
+        $this->storedFiles[] = $file;
+
+        $page = $this->form->getRecord();
+        $page->ImportedFromFileID = $file->ID;
+        $page->write();
+
+        return $file;
+    }
+
+    /**
+     * Builds and writes the table of contents for the document.
+     *
+     * @param bool $publishPage Should the parent page be published.
+     * @param File $preservedDocument Set if the link to the original document should be added.
+     */
+    protected function writeTOC($publishPages = false, $preservedDocument = null)
+    {
+        $page = $this->form->getRecord();
+        $content = '<ul>';
+
+        if ($page) {
+            // This includes subpages which are hidden from menus
+            $children = $page->AllChildren();
+            if ($children->count() > 0) {
+                foreach ($children as $child) {
+                    // Link with a shortcode, so the link keeps working if the page is moved or renamed
+                    $content .= '<li><a href="[sitetree_link,id=' . $child->ID . ']">' .
+                        Convert::raw2xml($child->Title) . '</a></li>';
+                }
+                $page->Content = $content . '</ul>';
+            } else {
+                $htmlValue = Injector::inst()->create(HTMLValue::class, $page->Content);
+                $node = $htmlValue->getBody()?->firstChild;
+                $h1 = $h2 = 1;
+                while ($node) {
+                    if ($node instanceof DOMElement && $node->tagName == 'h1') {
+                        $content .= '<li><a href="#h1.' . $h1 . '">' .
+                            Convert::raw2xml($this->getHeadingText($node)) .
+                            '</a></li>';
+                        $node->setAttributeNode(new DOMAttr("id", "h1.".$h1));
+                        $h1++;
+                    } elseif ($node instanceof DOMElement && $node->tagName == 'h2') {
+                        $content .= '<li class="menu-h2"><a href="#h2.' . $h2 . '">' .
+                            Convert::raw2xml($this->getHeadingText($node)) .
+                            '</a></li>';
+                        $node->setAttributeNode(new DOMAttr("id", "h2.".$h2));
+                        $h2++;
+                    }
+                    $node = $node->nextSibling;
+                }
+                $page->Content = $content . '</ul>' . $htmlValue->getContent();
+            }
+
+            // Add in the link to the original document, if provided. The shortcode means the document is
+            // published along with the page - a link to the draft file wouldn't work for the public.
+            if ($preservedDocument) {
+                $page->Content = '<p><a href="[file_link,id=' .
+                    $preservedDocument->ID .
+                    ']" title="download original document">download original document (' .
+                    Convert::raw2xml($preservedDocument->getSize()) .
+                    ')</a></p>' .
+                    $page->Content;
+            }
+
+            // Store the result
+            $page->write();
+            if ($publishPages) {
+                $page->publishRecursive();
+            }
+        }
+    }
+
+    /**
+     * Get the text of a heading on a single line, without any images which have been imported from it.
+     */
+    private function getHeadingText(DOMElement $heading): string
+    {
+        return trim(preg_replace(['/\[image [^\]]*\]/u', '/\s+/u'], ' ', $heading->textContent));
+    }
+
+    protected function getBodyText($doc, $node)
+    {
+        // Build a new doc
+        $htmldoc = new DOMDocument();
+        // Create the html element
+        $html = $htmldoc->createElement('html');
+        $htmldoc->appendChild($html);
+        // Append the body node
+        $html->appendChild($htmldoc->importNode($node, true));
+
+        // Get the text as html, remove the entry and exit root tags and return
+        $text = $htmldoc->saveHTML();
+        $text = preg_replace('/^.*<body>/', '', $text ?? '');
+        $text = preg_replace('/<\/body>.*$/', '', $text ?? '');
+
+        return $text;
+    }
+
+    /**
+     * Used only when writing the document that has been split by headers.
+     * Can write both to the chapter pages as well as the master page.
+     *
+     * @param string $subtitle Title of the chapter - if missing, it will write to the master page.
+     * @param $subdoc
+     * @param $subnode
+     * @param int $sort Order of the chapter page.
+     * @param $publishPages Whether to publish the resulting child/master pages.
+     */
+    protected function writeContent($subtitle, $subdoc, $subnode, $sort = null, $publishPages = false)
+    {
+        $record = $this->form->getRecord();
+
+        if ($subtitle) {
+            // Write the chapter page to a subpage.
+            // Reuse an existing page, unless it was written for an earlier section with the same title.
+            $pages = Page::get()->filter(['Title' => $subtitle, 'ParentID' => $record->ID])->sort('Sort');
+            if ($this->writtenChildIDs) {
+                $pages = $pages->exclude('ID', $this->writtenChildIDs);
+            }
+            $page = $pages->first();
+            if (!$page) {
+                $page = Page::create();
+                $page->ParentID = $record->ID;
+                $page->Title = $subtitle;
+            }
+
+            unset($this->unusedChildren[$page->ID]);
+
+            if ($sort) {
+                $page->Sort = $sort;
+            }
+            $page->Content = $this->getBodyText($subdoc, $subnode);
+            $page->write();
+            $this->writtenChildIDs[] = $page->ID;
+            if ($publishPages) {
+                $page->publishRecursive();
+            }
+        } else {
+            // Write to the master page.
+            $record->Content = $this->getBodyText($subdoc, $subnode);
+            $record->write();
+
+            if ($publishPages) {
+                $record->publishRecursive();
+            }
+        }
+    }
+
+    /**
+     * Imports a document at a certain path onto the current page and writes it.
+     * CAUTION: Overwrites any existing content on the page!
+     *
+     * @param array $tmpFile Array as received from PHP's POST upload.
+     * @param bool $splitHeader Heading level to split by.
+     * @param bool $publishPages Whether the underlying pages should be published after import.
+     * @param int $chosenFolderID ID of the working folder - here the converted file and images will be stored.
+     */
+    public function importFromPOST($tmpFile, $splitHeader = false, $publishPages = false, $chosenFolderID = null)
+    {
+
+        $fileDescriptor = [
+            'name' => $tmpFile['name'],
+            'path' => $tmpFile['tmp_name'],
+            'mimeType' => $tmpFile['type'] ?? ''
+        ];
+
+        $sourcePage = $this->form->getRecord();
+        $importerClass = $this->config()->get('importer_class');
+        $importer = Injector::inst()->create($importerClass, $fileDescriptor, $chosenFolderID);
+        $content = $importer->import();
+
+        if (is_array($content) && isset($content['error'])) {
+            $importer->cleanup();
+            return $content;
+        }
+
+        $emptyError = ['error' => _t(
+            ServiceConnector::class . '.PROCESSFAILED',
+            'Could not process document, please double-check you uploaded a .doc or .docx format.',
+            'Document Converter processes Word documents into HTML.'
+        )];
+
+        // Clean up with tidy (requires tidy module)
+        $tidy = new Tidy();
+        $tidy->parseString($content, ['output-xhtml' => true], 'utf8');
+        $tidy->cleanRepair();
+
+        $fragment = [];
+        foreach ($tidy->body()?->child ?? [] as $child) {
+            $fragment[] = $child->value;
+        }
+
+        $htmlValue = Injector::inst()->create(HTMLValue::class, implode("\n", $fragment));
+
+        if (trim(implode('', $fragment)) === '') {
+            $importer->cleanup();
+            return $emptyError;
+        }
+
+        // Sanitise
+        $santiser = Injector::inst()->create(HTMLEditorSanitiser::class, $this->getSanitiserConfig());
+        $santiser->sanitise($htmlValue);
+
+        // Load in the HTML
+        $doc = $htmlValue->getDocument();
+        $xpath = new DOMXPath($doc);
+
+        try {
+            $this->importImages($doc, $xpath, $importer->getOutputDir(), (int)$chosenFolderID);
+        } finally {
+            $importer->cleanup();
+        }
+        $this->removePlainAnchors($xpath);
+
+        $remove_rules = [
+            // Change any headers that contain font tags (other than font face tags) into p elements
+            '//h1[.//font[not(@face)]]' => 'p',
+            // Remove any font tags
+            '//font'
+        ];
+
+        foreach ($remove_rules as $rule => $parenttag) {
+            if (is_numeric($rule)) {
+                $rule = $parenttag;
+                $parenttag = null;
+            }
+
+            $nodes = [];
+            foreach ($xpath->query($rule) as $node) {
+                $nodes[] = $node;
+            }
+
+            foreach ($nodes as $node) {
+                $parent = $node->parentNode;
+
+                if ($parenttag) {
+                    $parent = $doc->createElement($parenttag);
+                    $node->nextSibling ?
+                        $node->parentNode->insertBefore($parent, $node->nextSibling) :
+                        $node->parentNode->appendChild($parent);
+                }
+
+                while ($node->firstChild) {
+                    $parent->appendChild($node->firstChild);
+                }
+                $node->parentNode->removeChild($node);
+            }
+        }
+
+        // Strip style, class, lang attributes.
+        $els = $doc->getElementsByTagName('*');
+        for ($i = 0; $i < $els->length; $i++) {
+            $el = $els->item($i);
+            $el->removeAttribute('class');
+            $el->removeAttribute('style');
+            $el->removeAttribute('lang');
+        }
+
+        $els = $doc->getElementsByTagName('*');
+
+        $headingXPath = [
+            'self::h1',
+            'self::h2',
+            'self::h3',
+            'self::h4',
+            'self::h5',
+            'self::h6',
+        ];
+        // Remove a bunch of unwanted elements
+        $clean = [
+            // Empty paragraphs
+            '//p[not(descendant-or-self::text() | descendant-or-self::img)]',
+            // Empty headers
+            '//*[' . implode(' | ', $headingXPath) . '][not(descendant-or-self::text() | descendant-or-self::img)]',
+        ];
+
+        foreach ($clean as $query) {
+            // First get all the nodes. Need to build array, as they'll disappear from the
+            // nodelist while we're deleteing them, causing the indexing to screw up.
+            $nodes = [];
+            foreach ($xpath->query($query) as $node) {
+                $nodes[] = $node;
+            }
+
+            // Then remove them all
+            foreach ($nodes as $node) {
+                if ($node->parentNode) {
+                    $targets = iterator_to_array($xpath->query('.//a[@id or @name]', $node));
+                    if ($targets && !$this->moveLinkTargets($xpath, $targets, $node)) {
+                        // There's nowhere else for links to lead to
+                        continue;
+                    }
+                    $node->parentNode->removeChild($node);
+                }
+            }
+        }
+
+        // Now split the document into portions by H1
+        $body = $doc->getElementsByTagName('body')->item(0);
+
+        if (!$body || (trim($body->textContent) === '' && !$xpath->query('.//img', $body)->length)) {
+            return $emptyError;
+        }
+
+        $this->writtenChildIDs = [];
+        $this->unusedChildren = [];
+        // All of the subpages are replaced, including those which are hidden from menus
+        foreach ($sourcePage->AllChildren() as $child) {
+            $this->unusedChildren[$child->ID] = $child;
+        }
+
+        $subtitle = null;
+        $subdoc = new DOMDocument();
+        $subnode = $subdoc->createElement('body');
+        $node = $body->firstChild;
+        $sort = 1;
+        $titleLength = Page::singleton()->dbObject('Title')->getSize();
+        if ($splitHeader == 1 || $splitHeader == 2) {
+            while ($node) {
+                // Headings without any text can't be used as a page title, so are treated as content
+                $heading = $node instanceof DOMElement && $node->tagName == 'h' . $splitHeader
+                    ? $this->getHeadingText($node)
+                    : '';
+                if ($heading !== '') {
+                    // The first section belongs to the main page. Write it even if it's empty, to replace old content.
+                    $this->writeContent($subtitle, $subdoc, $subnode, $sort, $publishPages);
+                    $sort++;
+
+                    $subdoc = new DOMDocument();
+                    $subnode = $subdoc->createElement('body');
+                    $subtitle = mb_substr($heading, 0, $titleLength);
+                } else {
+                    $subnode->appendChild($subdoc->importNode($node, true));
+                }
+
+                $node = $node->nextSibling;
+            }
+            $this->writeContent($subtitle, $subdoc, $subnode, $sort, $publishPages);
+        } else {
+            $this->writeContent($subtitle, $subdoc, $body, null, $publishPages);
+        }
+
+        foreach ($this->unusedChildren as $child) {
+            if ($child->canDelete()) {
+                $child->doArchive();
+            }
+        }
+
+        $sourcePage->write();
+    }
+
+    /**
+     * Get the HTML editor config which decides which elements and attributes are kept.
+     */
+    private function getSanitiserConfig(): HTMLEditorConfig
+    {
+        $config = HTMLEditorConfig::get_active();
+        if ($config->getElementRuleSet()->getElementRules()) {
+            return $config;
+        }
+
+        // The editor doesn't say what it allows (e.g. a plain textarea is being used, as there's no WYSIWYG module).
+        // Sanitising with that would remove every element, leaving the text without any headings or images.
+        $ruleSet = new HTMLEditorRuleSet();
+        foreach (static::config()->get('fallback_valid_elements') as $element => $attributes) {
+            if ($attributes === false || $attributes === null) {
+                continue;
+            }
+            $rule = new HTMLEditorElementRule($element);
+            foreach ((array)$attributes as $attribute) {
+                $rule->addAttributeRule(new HTMLEditorAttributeRule($attribute));
+            }
+            $ruleSet->addElementRule($rule);
+        }
+        return (new TextAreaConfig())->setElementRuleSet($ruleSet);
+    }
+
+    /**
+     * Remove anchors which don't lead anywhere, and which no link can lead to. What's in them is kept.
+     */
+    private function removePlainAnchors(DOMXPath $xpath): void
+    {
+        $anchors = $xpath->query('//a[not(@href) and not(string(@id)) and not(string(@name))]');
+        foreach (iterator_to_array($anchors) as $anchor) {
+            while ($anchor->firstChild) {
+                $anchor->parentNode->insertBefore($anchor->firstChild, $anchor);
+            }
+            $anchor->parentNode->removeChild($anchor);
+        }
+    }
+
+    /**
+     * Move anchors which links lead to into the next paragraph or heading, as what they're in is going to be removed.
+     *
+     * @param DOMElement[] $targets
+     * @return bool False if there's nothing to move them to.
+     */
+    private function moveLinkTargets(DOMXPath $xpath, array $targets, DOMElement $from): bool
+    {
+        $next = $xpath->query('following::*[self::p or self::h1 or self::h2 or self::h3 or self::h4 or self::h5'
+            . ' or self::h6 or self::li or self::td or self::th][1]', $from)->item(0);
+        if (!$next) {
+            return false;
+        }
+        foreach (array_reverse($targets) as $target) {
+            $next->insertBefore($target, $next->firstChild);
+        }
+        return true;
+    }
+
+    /**
+     * Store the images extracted alongside the document as Image records, and replace the
+     * matching img elements with image shortcodes.
+     */
+    private function importImages(DOMDocument $doc, DOMXPath $xpath, ?string $outputDir, int $chosenFolderID): void
+    {
+        $outputDir = $outputDir ? realpath($outputDir) : false;
+        if (!$outputDir) {
+            return;
+        }
+
+        $folder = $chosenFolderID ? Folder::get()->byID($chosenFolderID) : null;
+        foreach (iterator_to_array($xpath->query('//img')) as $img) {
+            $src = $img->getAttribute('src');
+            // Leave images which aren't part of the document, e.g. https://example.com/image.png
+            if (preg_match('#^([a-z][a-z0-9+.-]*:|//)#i', $src)) {
+                continue;
+            }
+
+            $path = realpath($outputDir . '/' . rawurldecode($src));
+            $extension = strtolower(pathinfo((string)$path, PATHINFO_EXTENSION));
+            // The src comes from the document, so make sure it can't be used to reach any other files.
+            if (!$path
+                || !is_file($path)
+                || !str_starts_with($path, $outputDir . DIRECTORY_SEPARATOR)
+                || File::get_app_category($extension) !== 'image'
+                || !in_array($extension, File::getAllowedExtensions())
+            ) {
+                // It can't be stored, so would only show as a broken image
+                $img->parentNode->removeChild($img);
+                continue;
+            }
+
+            // Reuse the image if the same one has been imported before
+            $image = Image::get()->filter([
+                'ParentID' => $folder ? $folder->ID : 0,
+                'FileHash' => sha1_file($path),
+            ])->first();
+            if (!$image) {
+                $image = Image::create();
+                $image->setFromLocalFile(
+                    $path,
+                    ($folder ? $folder->getFilename() : '') . basename($path),
+                    null,
+                    null,
+                    ['conflict' => AssetStore::CONFLICT_RENAME]
+                );
+                $image->write();
+                $this->storedFiles[] = $image;
+            }
+
+            $shortcode = sprintf('[image src="%s" id="%d"', $image->getURL(), $image->ID);
+            foreach (['width', 'height', 'alt', 'title'] as $name) {
+                // Remove characters which would break the shortcode
+                $value = str_replace(['"', '[', ']'], '', $img->getAttribute($name));
+                if ($value !== '') {
+                    $shortcode .= sprintf(' %s="%s"', $name, $value);
+                }
+            }
+            $img->parentNode->replaceChild($doc->createTextNode($shortcode . ']'), $img);
+        }
+    }
+}
