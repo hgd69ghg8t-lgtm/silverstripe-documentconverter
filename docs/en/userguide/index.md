@@ -11,7 +11,7 @@ The Document Converter module enables users to import a tree structure of pages,
 
 Whether the document converter options will appear on your website it depends on how it has been set up. For this manual we will assume the conversion has been allowed globally.
 
-Please note that the import process will replace the content of the page your are importing to, and it also has a licence to remove and replace all its children. It will still be possible to get the content back from the version history of the CMS, but it's good to keep that in mind.
+Please note that the import process will replace the content of the page your are importing to, and it will archive any existing children which aren't replaced by the import, unless you don't have permission to delete them. It will still be possible to get the content back from the version history of the CMS, but it's good to keep that in mind.
 
 ![Document converter import tab interface](_images/interface.png)
 
@@ -20,7 +20,7 @@ If you upload the document straight away the simplest scenario will be executed:
  * The content of the main page will be replaced by the imported markup
  * The original document will be removed afterwards
  * The page will remain in draft mode for you to preview the output
- * All images that came with the document will be stored in the top level directory of the assets
+ * All images that came with the document will be stored in the top level directory of the *Files* section of the CMS
 
 The interface will allow you to fine tune your import options. Import will start as soon as you choose the file to import, so set up the options beforehand. The options are, from top to bottom:
 
@@ -38,7 +38,7 @@ The interface will allow you to fine tune your import options. Import will start
   (see the *Split document into pages* option above).
 * *Publish modified pages*: in addition to performing all other actions it will publish the pages. Reviewing
   the conversion outcome is advised before publishing, so avoid this option unless you are sure what will
-  be produced.
+  be produced. This has no effect if you don't have permission to publish the page.
 
 ## Contributing
 
